@@ -494,20 +494,22 @@ object MuseProfile {
             }
         }
 
-        if (s.startsWith("{") || s.startsWith("[")) {
+        val lines = s.lineSequence().map { it.trim() }.filter { it.startsWith("{") || it.startsWith("[") }.toList()
+        if (lines.size <= 1 && (s.startsWith("{") || s.startsWith("["))) {
             parseOne(s)?.let { return it }
         }
 
         var bestUsage: JSONObject? = null
         var bestAvatar = ""
-        for (line in s.lineSequence()) {
-            val t = line.trim()
-            if (!t.startsWith("{") && !t.startsWith("[")) continue
+        for (t in lines) {
             val found = parseOne(t) ?: continue
             if (bestAvatar.isEmpty() && found.second.isNotEmpty()) bestAvatar = found.second
             if (found.first != null && (bestUsage == null || scoreUsageInfo(found.first) > scoreUsageInfo(bestUsage))) {
                 bestUsage = found.first
             }
+        }
+        if (bestUsage == null && bestAvatar.isEmpty() && (s.startsWith("{") || s.startsWith("["))) {
+            parseOne(s)?.let { return it }
         }
         return bestUsage to bestAvatar
     }

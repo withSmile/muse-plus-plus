@@ -607,7 +607,7 @@ function openMuseModal(muse) {
           <textarea id="mRole" placeholder="例如：负责视频剪辑节奏、转场与字幕方案">${esc(m.role)}</textarea></div>
       </div>
     </div>
-    ${isNew ? `<div class="hint" style="color:var(--sub);font-size:13px;line-height:1.6">保存后会打开该账号的独立浏览器窗口（独立 Cookie），请在里面登录对应的 Muse 账号。每个账号互不影响。</div>` : `
+    ${isNew ? `<div class="hint" style="color:var(--color-slate);font-size:13px;line-height:1.6">保存后会打开该账号的独立浏览器窗口（独立 Cookie），请在里面登录对应的 Muse 账号。每个账号互不影响。</div>` : `
     <fieldset><legend>网页自动化选择器（留空使用通用识别，识别不准时用“拾取”）</legend>
       ${SELECTOR_FIELDS.map(([k, label, hint]) => `
         <div class="sel-row"><span title="${esc(hint)}">${label}</span>
@@ -763,7 +763,7 @@ function openSettingsModal() {
       </div>
       <div class="field"><label>额外指令（可选）</label><textarea id="cExtra" placeholder="例如：所有交付物用 Markdown 表格；先让副指挥审核再交给老大">${esc(c.extraPrompt)}</textarea></div>
       <div class="field"><label><input type="checkbox" id="cSum" ${c.autoSummary !== false ? 'checked' : ''} style="width:auto;margin-right:6px" />多人交付后由总指挥自动汇总</label></div>
-      <div class="row" style="margin-bottom:12px"><button class="btn sm" id="cTest">测试连接</button><span id="cTestOut" style="color:var(--sub);font-size:13px"></span></div>
+      <div class="row" style="margin-bottom:12px"><button class="btn sm" id="cTest">测试连接</button><span id="cTestOut" style="color:var(--color-slate);font-size:13px"></span></div>
     </fieldset>
     <fieldset><legend>通用</legend>
       <div class="grid2">
@@ -778,7 +778,7 @@ function openSettingsModal() {
     <fieldset><legend>所有 Muse 的默认选择器（同一网站只需配置一次）</legend>
       ${SELECTOR_FIELDS.map(([k, label, hint]) => `
         <div class="sel-row"><span>${label}</span><input data-dsel="${k}" value="${esc(s.defaultSelectors?.[k] || '')}" placeholder="${esc(hint)}" /></div>`).join('')}
-      <div class="hint" style="color:var(--sub);font-size:12px;margin-bottom:10px">提示：在某个 Muse 的“设置”里拾取成功后，可把选择器复制到这里，所有账号共用。</div>
+      <div class="hint" style="color:var(--color-slate);font-size:12px;margin-bottom:10px">提示：在某个 Muse 的“设置”里拾取成功后，可把选择器复制到这里，所有账号共用。</div>
     </fieldset>
     <div class="modal-foot"><button class="btn" id="cancel">取消</button><button class="btn primary" id="ok">保存</button></div>
   `, root => {
@@ -825,6 +825,13 @@ function openSettingsModal() {
   });
 }
 
+// ---------------- 抽屉图标 ----------------
+const CLOSE_SVG = `<svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>`;
+const UPLOAD_SVG = `<svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>`;
+const FILE_SVG = `<svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>`;
+const BOOK_SVG = `<svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>`;
+const INFO_SVG = `<svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>`;
+
 // ---------------- 群文件 ----------------
 $('#btnFiles').addEventListener('click', () => openFilesDrawer());
 
@@ -832,20 +839,59 @@ async function openFilesDrawer() {
   const g = activeGroup();
   if (!g) return;
   const files = await call('file:list', g.id);
-  const size = n => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.ceil(n / 1024) + ' KB';
+  const size = n => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.ceil(n / 1024)) + ' KB';
   openDrawer(`
-    <div class="drawer-head"><h3>群文件 · ${esc(g.name)}</h3><button class="btn sm" id="close">关闭</button></div>
-    <div class="dropzone" id="drop">把文件拖到这里，或 <button class="btn sm" id="add">选择文件</button>
-      <div style="font-size:12px;margin-top:6px">文本类文件（txt / md / srt / csv 等）会自动作为资料供总指挥和 Muse 检索引用</div></div>
+    <div class="drawer-head">
+      <div class="drawer-title-wrap">
+        <h3>群文件</h3>
+        <span class="tag drawer-group-tag" title="${esc(g.name)}">${esc(g.name)}</span>
+        <span class="drawer-count">${files.length} 个</span>
+      </div>
+      <button class="drawer-close" id="close" title="关闭（Esc）" aria-label="关闭">${CLOSE_SVG}</button>
+    </div>
+    <div class="drawer-toolbar">
+      <div class="dropzone" id="drop" role="button" tabindex="0">
+        <div class="dropzone-ic">${UPLOAD_SVG}</div>
+        <div class="dropzone-title">拖拽文件到这里，或点击选择</div>
+        <div class="dropzone-desc">支持 txt / md / srt / csv 等文本类文件，上传后会自动供总指挥和 Muse 检索引用</div>
+        <button class="btn primary sm" type="button" id="add">选择本地文件</button>
+      </div>
+    </div>
     <div class="drawer-body">${files.length ? files.map(f => `
-      <div class="list-item"><div class="grow"><div class="title">${esc(f.name)}</div>
-        <div class="desc">${size(f.size)} · ${fmtTime(f.addedAt)}${f.text ? ' · 可检索' : ''}</div></div>
-        <button class="btn sm" data-open="${f.id}">位置</button><button class="btn sm danger" data-del="${f.id}">删除</button></div>`).join('')
-      : '<div class="section-title" style="text-align:center">还没有群文件</div>'}</div>
+      <div class="list-item">
+        <div class="list-item-ic">${FILE_SVG}</div>
+        <div class="grow">
+          <div class="title" title="${esc(f.name)}">${esc(f.name)}</div>
+          <div class="meta-row">
+            <span>${size(f.size)}</span>
+            <span>·</span>
+            <span>${fmtTime(f.addedAt)}</span>
+            ${f.text ? '<span class="tag green">可检索</span>' : ''}
+          </div>
+        </div>
+        <div class="list-item-ops">
+          <button class="btn sm" data-open="${f.id}">打开位置</button>
+          <button class="btn sm danger" data-del="${f.id}">删除</button>
+        </div>
+      </div>`).join('')
+      : `<div class="drawer-empty">
+          <div class="drawer-empty-ic">${FILE_SVG}</div>
+          <div class="drawer-empty-title">还没有群文件</div>
+          <div class="drawer-empty-desc">可以把项目素材、脚本、表格或参考文档放到这里，方便群内所有成员共享</div>
+          <button class="btn sm" type="button" id="emptyAdd">上传文件</button>
+        </div>`}</div>
   `, root => {
+    const pickFiles = async () => {
+      const added = await call('file:add', g.id, []);
+      if (added && added.length) openFilesDrawer();
+    };
     root.querySelector('#close').onclick = closeDrawer;
-    root.querySelector('#add').onclick = async () => { await call('file:add', g.id, []); openFilesDrawer(); };
+    root.querySelector('#add').onclick = e => { e.stopPropagation(); pickFiles(); };
+    const emptyAdd = root.querySelector('#emptyAdd');
+    if (emptyAdd) emptyAdd.onclick = pickFiles;
     const drop = root.querySelector('#drop');
+    drop.addEventListener('click', pickFiles);
+    drop.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickFiles(); } });
     drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
     drop.addEventListener('dragleave', () => drop.classList.remove('over'));
     drop.addEventListener('drop', async e => {
@@ -869,17 +915,45 @@ async function openKbDrawer() {
   if (!g) return;
   const list = await call('kb:list', g.id);
   openDrawer(`
-    <div class="drawer-head"><h3>知识库 · ${esc(g.name)}</h3><button class="btn sm" id="close">关闭</button></div>
-    <div class="row" style="margin-bottom:12px"><button class="btn primary sm" id="new">新建资料</button><button class="btn sm" id="import">导入文本文件</button>
-      <span style="color:var(--sub);font-size:12px">发消息时会按相关度自动附带给总指挥与 Muse</span></div>
+    <div class="drawer-head">
+      <div class="drawer-title-wrap">
+        <h3>知识库</h3>
+        <span class="tag drawer-group-tag" title="${esc(g.name)}">${esc(g.name)}</span>
+        <span class="drawer-count">${list.length} 条</span>
+      </div>
+      <button class="drawer-close" id="close" title="关闭（Esc）" aria-label="关闭">${CLOSE_SVG}</button>
+    </div>
+    <div class="drawer-toolbar">
+      <div class="drawer-actions">
+        <button class="btn primary sm" id="new">新建资料</button>
+        <button class="btn sm" id="import">导入文本文件</button>
+      </div>
+      <div class="drawer-note">${INFO_SVG}<span>发消息时会按相关度自动检索，并随上下文附带给总指挥与各 Muse 成员。</span></div>
+    </div>
     <div class="drawer-body">${list.length ? list.map(k => `
-      <div class="list-item"><div class="grow"><div class="title">${esc(k.title)}</div>
-        <div class="desc">${esc(k.content.slice(0, 80).replace(/\s+/g, ' '))} · ${k.content.length} 字</div></div>
-        <button class="btn sm" data-edit="${k.id}">编辑</button><button class="btn sm danger" data-del="${k.id}">删除</button></div>`).join('')
-      : '<div class="section-title" style="text-align:center">还没有资料，可以放项目背景、风格规范、素材清单等</div>'}</div>
+      <div class="list-item">
+        <div class="list-item-ic">${BOOK_SVG}</div>
+        <div class="grow">
+          <div class="title" title="${esc(k.title)}">${esc(k.title)}</div>
+          <div class="desc">${esc(k.content.slice(0, 120).replace(/\s+/g, ' ')) || '（暂无正文内容）'}</div>
+          <div class="meta-row"><span>${k.content.length} 字</span></div>
+        </div>
+        <div class="list-item-ops">
+          <button class="btn sm" data-edit="${k.id}">编辑</button>
+          <button class="btn sm danger" data-del="${k.id}">删除</button>
+        </div>
+      </div>`).join('')
+      : `<div class="drawer-empty">
+          <div class="drawer-empty-ic">${BOOK_SVG}</div>
+          <div class="drawer-empty-title">还没有知识库资料</div>
+          <div class="drawer-empty-desc">可以存放项目背景、风格规范、角色设定、素材清单等常用说明</div>
+          <button class="btn primary sm" type="button" id="emptyNew">新建第一条资料</button>
+        </div>`}</div>
   `, root => {
     root.querySelector('#close').onclick = closeDrawer;
     root.querySelector('#new').onclick = () => openKbEditor(g.id, null);
+    const emptyNew = root.querySelector('#emptyNew');
+    if (emptyNew) emptyNew.onclick = () => openKbEditor(g.id, null);
     root.querySelector('#import').onclick = async () => { await call('kb:import', g.id); openKbDrawer(); };
     root.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => openKbEditor(g.id, list.find(k => k.id === b.dataset.edit)));
     root.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
