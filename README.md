@@ -28,6 +28,15 @@ npm run dist
 
 推送 `v*` 标签到 GitHub 时，`.github/workflows/release.yml` 会自动运行自检、打包并创建 Release。
 
+### Android 独立版（APK）
+
+工程位于 `android/` 目录，基于 **AndroidX WebKit `MULTI_PROFILE`** 为每个 Muse 账号提供独立的 Cookie 与登录态隔离，支持群聊、`@` 派活、接力、群文件、知识库、头像/额度自动同步及 OpenAI 兼容总指挥 API。
+
+推送 `v*` 标签到 GitHub 时，`.github/workflows/release.yml` 会同时构建并发布：
+- `Muse++-Setup-0.1.0.exe`（Windows NSIS 安装向导）
+- `Muse++-Portable-0.1.0.exe`（Windows 免安装便携版）
+- `Muse++-Android-0.1.0.apk`（Android 独立安装包，Android 9.0+）
+
 ## 协议
 
 [MIT](LICENSE)

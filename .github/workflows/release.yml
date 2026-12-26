@@ -1,4 +1,4 @@
-name: Release Windows Installer
+name: Release Windows & Android
 
 on:
   push:
@@ -31,10 +31,58 @@ jobs:
       - name: Build Windows installers
         run: npm run dist
 
-      - name: Upload release assets
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installers
+          path: dist/*.exe
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Run unit tests & build release APK
+        run: gradle -p android testDebugUnitTest assembleRelease
+
+      - name: Rename APK
+        run: |
+          mkdir -p android-dist
+          cp android/app/build/outputs/apk/release/app-release.apk android-dist/Muse++-Android-0.1.0.apk
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: android-dist/*.apk
+
+  publish-release:
+    needs: [build-windows, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/*.exe
+            release-assets/*.exe
+            release-assets/*.apk
           generate_release_notes: true
