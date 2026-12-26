@@ -1,0 +1,998 @@
+// Muse 多账号网页驱动：每个 Muse 账号对应一个独立 partition 的隐藏浏览器窗口，
+// 通过注入脚本向网页输入消息、多策略等待并读取 AI 回复，并自动同步头像与额度。
+const fs = require('fs');
+const path = require('path');
+const { BrowserWindow } = require('electron');
+const { parseUsageText, extractFromNetworkJson } = require('./museProfile');
+const { getIconPath } = require('./paths');
+
+const ICON_PATH = getIconPath();
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// 注入到 Muse 网页中的辅助函数（v5：支持不依赖语义类名的通用锚点后置读取与基线差分）
+const PAGE_HELPERS = String.raw`
+(() => {
+  if (window.__musepp && window.__musepp.v === 6) return;
+  const visible = el => {
+    if (!el || !el.getBoundingClientRect) return false;
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+  };
+  const qsa = (sel, root = document) => { try { return Array.from(root.querySelectorAll(sel)); } catch { return []; } };
+  const outermost = list => list.filter(el => !list.some(o => o !== el && o.contains(el)));
+  const textOf = el => (el ? (el.innerText || el.textContent || '') : '').replace(/\u00a0/g, ' ').trim();
+  const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
+
+  const INPUT_CANDIDATES = [
+    'textarea',
+    '[contenteditable="true"]',
+    '[contenteditable="plaintext-only"]',
+    '[contenteditable=""]',
+    '[role="textbox"]',
+    'input[type="text"]'
+  ];
+  const MSG_CANDIDATES = [
+    '[data-message-author-role="assistant"]', '[data-role="assistant"]', '[data-author="assistant"]',
+    '[class*="assistant-message" i]', '[class*="bot-message" i]', '[class*="ai-message" i]',
+    '[class*="message-assistant" i]', '[class*="assistant" i]', '[class*="answer" i]',
+    '.markdown', '[class*="markdown" i]'
+  ];
+  const SEND_CANDIDATES = [
+    'button[data-testid*="send" i]', 'button[aria-label*="send" i]', 'button[aria-label*="发送"]',
+    'button[title*="发送"]', 'button[class*="send" i]', '[role="button"][class*="send" i]', 'button[type="submit"]'
+  ];
+  const STOP_CANDIDATES = [
+    'button[aria-label*="stop" i]', 'button[aria-label*="停止"]', 'button[data-testid*="stop" i]',
+    '[class*="stop-generat" i]', '[class*="typing" i]', '[class*="generating" i]', '[class*="loading-dots" i]'
+  ];
+
+  const SKIP_TAGS = new Set(['BUTTON', 'SVG', 'PATH', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'INPUT', 'SELECT', 'IFRAME']);
+
+  function isThinkingText(t) {
+    const s = norm(t).toLowerCase();
+    if (!s) return false;
+    if (/^[.·•…\s]+$/.test(s)) return true;
+    return /^(?:thinking|generating|searching|working|loading|typing|reasoning|思考中|正在思考|生成中|正在生成|输入中|检索中|搜索中|请稍候)[.·•…!\s]*$/i.test(s);
+  }
+
+  function isNoiseLine(line) {
+    const s = norm(line);
+    if (!s) return true;
+    if (/^\d{1,2}:\d{2}(?:\s*(?:am|pm))?$/i.test(s)) return true;
+    if (/^(?:copy|copied|edit|share|regenerate|retry|like|dislike|good response|bad response|reply|more|sent|delivered|read|复制|已复制|编辑|分享|重新生成|重试|赞|踩|回复|更多|已读|已发送)$/i.test(s)) return true;
+    return false;
+  }
+
+  function cleanReplyText(el) {
+    if (!el || !visible(el)) return '';
+    const pieces = [];
+    const BLOCK_TAGS = new Set(['P', 'DIV', 'LI', 'BR', 'TR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'PRE', 'BLOCKQUOTE']);
+    function walk(node) {
+      if (node.nodeType === 3) {
+        const v = node.nodeValue || '';
+        if (v) pieces.push(v);
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      if (SKIP_TAGS.has(node.tagName)) return;
+      if (node.getAttribute('role') === 'button') return;
+      if (node.getAttribute('aria-hidden') === 'true') return;
+      if (node.getAttribute('contenteditable') === 'true') return;
+      const st = getComputedStyle(node);
+      if (st.display === 'none' || st.visibility === 'hidden') return;
+      const isBlock = BLOCK_TAGS.has(node.tagName);
+      if (node.tagName === 'BR') { pieces.push('\n'); return; }
+      if (isBlock && pieces.length && pieces[pieces.length - 1] !== '\n') pieces.push('\n');
+      for (const ch of node.childNodes) walk(ch);
+      if (isBlock && pieces.length && pieces[pieces.length - 1] !== '\n') pieces.push('\n');
+    }
+    walk(el);
+    const lines = pieces.join('').replace(/\u00a0/g, ' ').split(/\n+/)
+      .map(l => l.trim())
+      .filter(l => l && !isNoiseLine(l));
+    return lines.join('\n').trim();
+  }
+
+  function findInput(sel) {
+    if (sel) return qsa(sel).filter(visible).pop() || null;
+    for (const c of INPUT_CANDIDATES) {
+      const list = qsa(c).filter(visible).filter(el => !el.disabled && !el.readOnly);
+      if (list.length) return list.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)[0];
+    }
+    return null;
+  }
+
+  function findComposerRoot(input) {
+    if (!input) return null;
+    const form = input.closest('form');
+    if (form && form.getBoundingClientRect().height < window.innerHeight * 0.4) return form;
+    let cur = input;
+    let best = input;
+    for (let i = 0; i < 6 && cur && cur !== document.body; i++) {
+      const r = cur.getBoundingClientRect();
+      if (r.height > window.innerHeight * 0.35) break;
+      best = cur;
+      cur = cur.parentElement;
+    }
+    return best;
+  }
+
+  function chatColumnBounds(input) {
+    if (input && visible(input)) {
+      const r = input.getBoundingClientRect();
+      if (r.width > 120) {
+        return { left: Math.max(0, Math.min(r.left - 240, window.innerWidth * 0.12)), right: window.innerWidth };
+      }
+    }
+    return { left: Math.min(260, window.innerWidth * 0.12), right: window.innerWidth };
+  }
+
+  function inChatColumn(el, bounds, composerRoot) {
+    if (!el || !visible(el)) return false;
+    if (composerRoot && (composerRoot === el || composerRoot.contains(el) || el.contains(composerRoot))) return false;
+    if (el.closest('nav, aside')) return false;
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    return cx >= bounds.left && cx <= bounds.right;
+  }
+
+  function isSameAnchor(text, anchors) {
+    const nt = norm(text);
+    if (!nt) return false;
+    for (const a of anchors) {
+      if (a && (nt === a || (a.length >= 12 && nt.includes(a)) || (nt.length >= 12 && a.includes(nt)))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function buildAnchors(sentText) {
+    const raw = String(sentText || '').trim();
+    if (!raw) return [];
+    const out = [];
+    const push = s => {
+      const n = norm(s);
+      if (n.length >= 2 && !out.includes(n)) out.push(n);
+    };
+    const afterMarker = raw.split(/——\s*来自\s*.*?\s*的消息\s*——/);
+    if (afterMarker.length > 1) {
+      const taskPart = afterMarker[afterMarker.length - 1]
+        .split(/请直接给出你在群里的回复/)[0].trim();
+      push(taskPart);
+      const tLines = taskPart.split(/\n+/).map(x => x.trim()).filter(Boolean);
+      if (tLines.length) {
+        push(tLines[0].slice(0, 60));
+        push(tLines[tLines.length - 1].slice(0, 60));
+      }
+    }
+    const lines = raw.split(/\n+/).map(x => x.trim()).filter(Boolean);
+    if (raw.length <= 120) push(raw);
+    if (lines.length) {
+      push(lines[0].slice(0, 60));
+      if (lines.length > 1) push(lines[lines.length - 1].slice(0, 60));
+    }
+    push(raw.slice(0, 48));
+    // 优先使用更具体、更长的锚点
+    return out.sort((a, b) => b.length - a.length).slice(0, 8);
+  }
+
+  function findLastAnchorElement(anchors, bounds, composerRoot) {
+    if (!anchors.length) return null;
+    const all = qsa('div, p, span, li, article, section');
+    // 从后向前找匹配锚点的最深可见元素（最后一次发送）
+    for (const anchor of anchors) {
+      const needle = anchor.slice(0, 48);
+      if (needle.length < 2) continue;
+      for (let i = all.length - 1; i >= 0; i--) {
+        const el = all[i];
+        if (!inChatColumn(el, bounds, composerRoot)) continue;
+        const t = norm(textOf(el));
+        if (!t || t.length > Math.max(2400, needle.length * 4)) continue;
+        const hit = needle.length <= 6 ? (t === needle) : t.includes(needle);
+        if (!hit) continue;
+        // 跳过那些有子元素也匹配该锚点的外层容器，确保取到最深匹配节点
+        const deeper = Array.from(el.children).some(ch => {
+          if (!visible(ch)) return false;
+          const ct = norm(textOf(ch));
+          return needle.length <= 6 ? (ct === needle) : ct.includes(needle);
+        });
+        if (!deeper) return el;
+      }
+    }
+    return null;
+  }
+
+  function collectFollowingText(anchorEl, anchors, bounds, composerRoot) {
+    const pieces = [];
+    const seen = new Set();
+    let cur = anchorEl;
+    for (let depth = 0; depth < 16 && cur && cur !== document.body; depth++) {
+      const tag = cur.tagName;
+      if (tag === 'MAIN') break;
+      let sib = cur.nextElementSibling;
+      while (sib) {
+        if (inChatColumn(sib, bounds, composerRoot) && !['HEADER', 'FOOTER', 'NAV', 'ASIDE'].includes(sib.tagName)) {
+          const cleaned = cleanReplyText(sib);
+          if (cleaned && !isSameAnchor(cleaned, anchors) && !seen.has(cleaned)) {
+            seen.add(cleaned);
+            pieces.push(cleaned);
+          }
+        }
+        sib = sib.nextElementSibling;
+      }
+      if (pieces.some(p => !isThinkingText(p))) break;
+      cur = cur.parentElement;
+    }
+    return pieces.join('\n').trim();
+  }
+
+  function extractAfterAnchor(sentText, input) {
+    const composerRoot = findComposerRoot(input);
+    const bounds = chatColumnBounds(input);
+    const anchors = buildAnchors(sentText);
+    const anchorEl = findLastAnchorElement(anchors, bounds, composerRoot);
+    if (!anchorEl) return '';
+    return collectFollowingText(anchorEl, anchors, bounds, composerRoot);
+  }
+
+  function extractColumnBlocks(input) {
+    const composerRoot = findComposerRoot(input);
+    const bounds = chatColumnBounds(input);
+    const nodes = outermost(qsa('article, [role="listitem"], [data-testid*="message" i], div, p'));
+    const out = [];
+    const seen = new Set();
+    const candidates = qsa('div, p, article, li');
+    for (const el of candidates) {
+      if (!inChatColumn(el, bounds, composerRoot)) continue;
+      if (['HEADER', 'FOOTER', 'NAV', 'ASIDE'].includes(el.tagName)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.height > window.innerHeight * 0.85 || r.width < 30) continue;
+      // 只收集叶子段落/消息级块，避免把整页文本打包进来
+      const hasLargeChild = Array.from(el.children).some(ch => {
+        if (!visible(ch)) return false;
+        const ct = norm(textOf(ch));
+        return ct.length >= 2 && ch.tagName !== 'STRONG' && ch.tagName !== 'EM' && ch.tagName !== 'CODE' && ch.tagName !== 'A' && ch.tagName !== 'SPAN';
+      });
+      if (hasLargeChild && el.tagName !== 'P') continue;
+      const t = cleanReplyText(el);
+      if (!t || seen.has(t)) continue;
+      seen.add(t);
+      out.push(t);
+    }
+    return out;
+  }
+
+  function extractDiffBlocks(sentText, input) {
+    const base = window.__museppBaseline;
+    if (!base || !base.size) return '';
+    const anchors = buildAnchors(sentText);
+    const blocks = extractColumnBlocks(input);
+    const fresh = blocks.filter(t => !base.has(t) && !isSameAnchor(t, anchors));
+    if (!fresh.length) return '';
+    const real = fresh.filter(t => !isThinkingText(t));
+    return (real.length ? real : fresh).join('\n').trim();
+  }
+
+  function extractLastChatBlock(input) {
+    const composerRoot = findComposerRoot(input);
+    const bounds = chatColumnBounds(input);
+    const candidates = qsa('div, p, article, li');
+    let lastEl = null;
+    let lastText = '';
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const el = candidates[i];
+      if (!inChatColumn(el, bounds, composerRoot)) continue;
+      if (['HEADER', 'FOOTER', 'NAV', 'ASIDE'].includes(el.tagName)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.height > window.innerHeight * 0.75 || r.width < 30) continue;
+      const hasLargeChild = Array.from(el.children).some(ch => {
+        if (!visible(ch)) return false;
+        const ct = norm(textOf(ch));
+        return ct.length >= 2 && ch.tagName !== 'STRONG' && ch.tagName !== 'EM' && ch.tagName !== 'CODE' && ch.tagName !== 'A' && ch.tagName !== 'SPAN';
+      });
+      if (hasLargeChild && el.tagName !== 'P') continue;
+      const t = cleanReplyText(el);
+      if (t && !isThinkingText(t)) { lastEl = el; lastText = t; break; }
+    }
+    if (!lastEl) return '';
+    // 若父容器紧凑且不包含提问头/输入区，向上合并 1~2 层以完整返回多段回复
+    let cur = lastEl;
+    let best = lastText;
+    for (let i = 0; i < 2; i++) {
+      const p = cur.parentElement;
+      if (!p || p === document.body || ['MAIN', 'NAV', 'ASIDE'].includes(p.tagName)) break;
+      if (composerRoot && p.contains(composerRoot)) break;
+      const pr = p.getBoundingClientRect();
+      if (pr.height > window.innerHeight * 0.75) break;
+      const pt = cleanReplyText(p);
+      if (!pt || pt.length > 2000 || pt.includes('【Muse++ 群聊')) break;
+      if (pt.length >= best.length) best = pt;
+      cur = p;
+    }
+    return best;
+  }
+
+  function findMessages(sel) {
+    if (sel) return outermost(qsa(sel));
+    for (const c of MSG_CANDIDATES) {
+      const list = outermost(qsa(c)).filter(el => textOf(el).length > 0 && !el.querySelector('textarea,[contenteditable="true"]'));
+      if (list.length) return list;
+    }
+    return [];
+  }
+
+  function isGenerating(sel) {
+    if (sel) return qsa(sel).some(visible);
+    if (STOP_CANDIDATES.some(c => qsa(c).some(visible))) return true;
+    return qsa('button').some(b => visible(b) && /^(停止|停止生成|Stop|Stop generating)$/i.test(textOf(b)));
+  }
+
+  function findSend(sel, input) {
+    if (sel) return qsa(sel).filter(visible).pop() || null;
+    const scope = input ? (input.closest('form') || input.parentElement?.parentElement?.parentElement || document) : document;
+    for (const root of [scope, document]) {
+      for (const c of SEND_CANDIDATES) {
+        const b = qsa(c, root).filter(visible).pop();
+        if (b) return b;
+      }
+    }
+    return null;
+  }
+
+  function readElementAvatar(el) {
+    if (!el) return null;
+    if (el.tagName === 'IMG') {
+      const src = el.currentSrc || el.src || '';
+      if (/^data:image\//i.test(src)) return { dataUrl: src };
+      if (/^https?:\/\//i.test(src)) return { url: src };
+      return null;
+    }
+    if (el.tagName === 'CANVAS') {
+      try {
+        const dataUrl = el.toDataURL('image/png');
+        if (dataUrl && dataUrl.length > 200) return { dataUrl };
+      } catch {}
+    }
+    if (el.tagName === 'VIDEO') {
+      try {
+        const c = document.createElement('canvas');
+        c.width = 96; c.height = 96;
+        c.getContext('2d').drawImage(el, 0, 0, 96, 96);
+        const dataUrl = c.toDataURL('image/png');
+        if (dataUrl && dataUrl.length > 200) return { dataUrl };
+      } catch {}
+      if (el.poster && /^https?:\/\//i.test(el.poster)) return { url: el.poster };
+    }
+    const bg = getComputedStyle(el).backgroundImage || '';
+    const m = bg.match(/url\(["']?(.*?)["']?\)/);
+    if (m && m[1]) {
+      if (/^data:image\//i.test(m[1])) return { dataUrl: m[1] };
+      if (/^https?:\/\//i.test(m[1])) return { url: m[1] };
+    }
+    const inner = el.querySelector('img, canvas, video');
+    return inner ? readElementAvatar(inner) : null;
+  }
+
+  const USAGE_STRONG_RE = /(?:额外\s*\d|已用\s*\d|剩余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:词元|token)|余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:词元|token)|\d+\s*%\s*(?:used|left|remaining)|[\d.,]+\s*[bmk]?\s*(?:muse\s+)?tokens?\s*(?:left|remaining|used)|[\d.,]+\s*[bmk]?\s*\/\s*[\d.,]+\s*[bmk]?\s*tokens?)/i;
+
+  function extractUsage(sel) {
+    if (sel.usage) {
+      return qsa(sel.usage).map(textOf).filter(Boolean).join(' · ').slice(0, 140);
+    }
+    const candidates = [];
+    const nodes = qsa('span, div, p, a, button, small, label');
+    for (const el of nodes) {
+      if (!visible(el)) continue;
+      const t = textOf(el);
+      if (!t || t.length < 4 || t.length > 100) continue;
+      if (el.children.length > 3) continue;
+      if (!USAGE_STRONG_RE.test(t)) continue;
+      let best = t;
+      const p = el.parentElement;
+      if (p && visible(p)) {
+        const pt = textOf(p);
+        if (pt.length > t.length && pt.length <= 120 && USAGE_STRONG_RE.test(pt)) best = pt;
+      }
+      const r = el.getBoundingClientRect();
+      let score = 0;
+      if (/(?:词元|tokens?)/i.test(best)) score += 6;
+      if (/\d+\s*%/.test(best)) score += 4;
+      if (/(?:额外|已用|剩余|余|left|remaining|used)/i.test(best)) score += 4;
+      if (/(?:\d{1,2}月\d{1,2}日|reset|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i.test(best)) score += 2;
+      if (r.left < window.innerWidth * 0.35 || r.top < 120 || r.bottom > window.innerHeight - 160) score += 2;
+      candidates.push({ text: best.replace(/\s+/g, ' ').trim(), score });
+    }
+    candidates.sort((a, b) => b.score - a.score || a.text.length - b.text.length);
+    return candidates[0] ? candidates[0].text.slice(0, 140) : '';
+  }
+
+  function extractAvatar(sel) {
+    if (sel.avatar) {
+      const el = qsa(sel.avatar).filter(visible)[0] || qsa(sel.avatar)[0];
+      return readElementAvatar(el);
+    }
+    const candidates = [];
+    for (const el of qsa('img, canvas, video')) {
+      if (!visible(el)) continue;
+      const r = el.getBoundingClientRect();
+      const maxDim = Math.max(r.width, r.height);
+      const minDim = Math.min(r.width, r.height);
+      if (minDim < 24 || maxDim > 320) continue;
+      const ratio = r.width / r.height;
+      if (ratio < 0.7 || ratio > 1.45) continue;
+
+      const meta = [
+        el.alt || '', el.title || '', el.className || '', el.id || '',
+        el.getAttribute('data-testid') || '', el.getAttribute('aria-label') || '',
+        el.currentSrc || el.src || ''
+      ].join(' ').toLowerCase();
+      if (/(?:favicon|wordmark|sprite|banner|emoji|sticker|meta-logo|facebook-logo)/i.test(meta)) continue;
+
+      let score = 0;
+      if (/(?:muse|avatar|agent|assistant|persona|profile|bot|头像)/i.test(meta)) score += 6;
+      if (el.tagName === 'VIDEO' || el.tagName === 'CANVAS') score += 3;
+      const br = parseFloat(getComputedStyle(el).borderRadius) || 0;
+      if (br >= 8) score += 2;
+      if (r.top < 140 || r.left < 320) score += 2;
+      if (r.width >= 36 && r.width <= 128) score += 2;
+      if (el.tagName === 'IMG' && /^data:image\/svg/i.test(el.currentSrc || el.src || '')) score -= 5;
+      if (score >= 4) {
+        const res = readElementAvatar(el);
+        if (res) candidates.push({ score, res });
+      }
+    }
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0] ? candidates[0].res : null;
+  }
+
+  window.__musepp = {
+    v: 6,
+    captureBaseline(sel) {
+      const input = findInput(sel.input);
+      window.__museppBaseline = new Set(extractColumnBlocks(input));
+      return window.__museppBaseline.size;
+    },
+    clearBaseline() {
+      window.__museppBaseline = null;
+    },
+    snapshot(sel, sentText) {
+      const input = findInput(sel.input);
+      let lastText = '';
+      let count = 0;
+      let source = 'none';
+
+      // 1) 显式配置了 AI 回复选择器时优先使用
+      if (sel.assistantMessage) {
+        const list = findMessages(sel.assistantMessage);
+        count = list.length;
+        lastText = list.length ? (cleanReplyText(list[list.length - 1]) || textOf(list[list.length - 1])) : '';
+        source = 'selector';
+      } else {
+        // 2) 优先按发送锚点读取其后新出现的回复（不依赖混淆类名）
+        if (sentText) {
+          const anchored = extractAfterAnchor(sentText, input);
+          if (anchored) {
+            lastText = anchored;
+            count = 1;
+            source = 'anchor';
+          }
+        }
+        // 3) 兼容标准语义类名
+        if (!lastText) {
+          const list = findMessages('');
+          if (list.length) {
+            count = list.length;
+            lastText = cleanReplyText(list[list.length - 1]) || textOf(list[list.length - 1]);
+            source = 'heuristic';
+          }
+        }
+        // 4) 聊天列基线文本差分兜底
+        if (!lastText && sentText) {
+          const diff = extractDiffBlocks(sentText, input);
+          if (diff) {
+            lastText = diff;
+            count = 1;
+            source = 'diff';
+          }
+        }
+      }
+
+      const thinking = isThinkingText(lastText);
+      const generating = isGenerating(sel.generating) || thinking;
+      return { count, lastText, generating, thinking, source };
+    },
+    pullLatest(sel, anchorText) {
+      const input = findInput(sel.input);
+      if (sel.assistantMessage) {
+        const list = findMessages(sel.assistantMessage);
+        if (list.length) {
+          const t = cleanReplyText(list[list.length - 1]) || textOf(list[list.length - 1]);
+          if (t && !isThinkingText(t)) return { text: t, source: 'selector' };
+        }
+      }
+      if (anchorText) {
+        const anchored = extractAfterAnchor(anchorText, input);
+        if (anchored && !isThinkingText(anchored)) return { text: anchored, source: 'anchor' };
+      }
+      const list = findMessages('');
+      if (list.length) {
+        const t = cleanReplyText(list[list.length - 1]) || textOf(list[list.length - 1]);
+        if (t && !isThinkingText(t)) return { text: t, source: 'heuristic' };
+      }
+      const fallback = extractLastChatBlock(input);
+      if (fallback) return { text: fallback, source: 'column' };
+      return { text: '', source: 'none' };
+    },
+    focusAndClear(sel) {
+      const el = findInput(sel.input);
+      if (!el) return { ok: false, error: '未找到输入框，请在 Muse 设置中拾取“输入框”选择器' };
+      el.scrollIntoView({ block: 'center' });
+      el.focus();
+      if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, '');
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        document.execCommand('selectAll', false);
+        document.execCommand('delete', false);
+      }
+      return { ok: true };
+    },
+    inputText(sel) {
+      const el = findInput(sel.input);
+      return el ? (el.value !== undefined && el.tagName !== 'DIV' ? el.value : textOf(el)) : '';
+    },
+    clickSend(sel) {
+      const input = findInput(sel.input);
+      const b = findSend(sel.sendButton, input);
+      if (b && !b.disabled && b.getAttribute('aria-disabled') !== 'true') { b.click(); return true; }
+      return false;
+    },
+    usage(sel) { return extractUsage(sel); },
+    avatar(sel) { return extractAvatar(sel); }
+  };
+})();
+`;
+
+// 元素拾取器：鼠标悬停高亮，点击后生成 CSS 选择器并通过 console 回传
+const PICKER_SCRIPT = mode => String.raw`
+(() => {
+  if (window.__museppPicker) window.__museppPicker.stop();
+  const MODE = ${JSON.stringify(mode)};
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;border:2px solid #1e40af;background:rgba(30,64,175,.14);border-radius:4px;transition:all .05s';
+  const tip = document.createElement('div');
+  tip.style.cssText = 'position:fixed;z-index:2147483647;top:10px;left:50%;transform:translateX(-50%);background:#0f172a;color:#fff;padding:8px 14px;border-radius:8px;font:14px sans-serif;box-shadow:0 4px 20px rgba(0,0,0,.35)';
+  tip.textContent = 'Muse++ 拾取模式：点击目标元素（' + MODE + '），按 Esc 取消';
+  document.body.append(box, tip);
+  const okClass = c => c && c.length < 40 && !/^(css|sc|jsx|emotion)-|[0-9a-f]{6,}|:|\[|\//i.test(c);
+  const esc = s => CSS.escape(s);
+  function part(el, withClass) {
+    let p = el.tagName.toLowerCase();
+    if (withClass) {
+      const cls = Array.from(el.classList).filter(okClass).slice(0, 3);
+      if (cls.length) p += cls.map(c => '.' + esc(c)).join('');
+    }
+    for (const a of ['data-testid', 'data-role', 'data-message-author-role', 'role', 'aria-label', 'name', 'placeholder']) {
+      const v = el.getAttribute(a);
+      if (v && v.length < 40 && !(a === 'aria-label' && MODE === 'assistantMessage')) { p += '[' + a + '="' + v.replace(/"/g, '\\"') + '"]'; break; }
+    }
+    return p;
+  }
+  function build(el) {
+    if (MODE !== 'assistantMessage' && MODE !== 'usage' && MODE !== 'avatar' && el.id && !/\d{3,}/.test(el.id)) return '#' + esc(el.id);
+    const parts = [];
+    let cur = el;
+    for (let i = 0; cur && cur !== document.body && i < 4; i++) {
+      parts.unshift(part(cur, true));
+      const sel = parts.join(' > ');
+      let n; try { n = document.querySelectorAll(sel); } catch { n = []; }
+      const hit = Array.from(n).includes(el);
+      const generic = MODE === 'assistantMessage';
+      const hasHook = /[.\[]/.test(parts[0]);
+      if (hit && (generic ? hasHook || i >= 1 : n.length === 1)) return sel;
+      cur = cur.parentElement;
+    }
+    return parts.join(' > ');
+  }
+  let current = null;
+  const move = e => {
+    current = e.target;
+    const r = current.getBoundingClientRect();
+    Object.assign(box.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' });
+  };
+  const click = e => {
+    e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+    const sel = build(current || e.target);
+    let count = 0; try { count = document.querySelectorAll(sel).length; } catch {}
+    console.log('__MUSEPP_PICK__' + JSON.stringify({ mode: MODE, selector: sel, count }));
+    stop();
+  };
+  const key = e => { if (e.key === 'Escape') { console.log('__MUSEPP_PICK__' + JSON.stringify({ mode: MODE, cancel: true })); stop(); } };
+  function stop() {
+    document.removeEventListener('mousemove', move, true);
+    document.removeEventListener('click', click, true);
+    document.removeEventListener('keydown', key, true);
+    box.remove(); tip.remove();
+    window.__museppPicker = null;
+  }
+  document.addEventListener('mousemove', move, true);
+  document.addEventListener('click', click, true);
+  document.addEventListener('keydown', key, true);
+  window.__museppPicker = { stop };
+})();
+`;
+
+class MuseManager {
+  constructor(store, emit) {
+    this.store = store;
+    this.emit = emit;          // (channel, payload) => 发给渲染进程
+    this.windows = new Map();  // museId -> BrowserWindow
+    this.queues = new Map();   // museId -> Promise（同一账号串行发送）
+    this.busy = new Set();
+    this.netRequests = new Map(); // `${museId}:${requestId}` -> url
+    this.quitting = false;
+    this._usageTimer = setInterval(() => this.refreshAllUsage(), 60 * 1000);
+  }
+
+  isLoaded(museId) {
+    const win = this.windows.get(museId);
+    return !!(win && !win.isDestroyed());
+  }
+
+  ensureWindow(museId) {
+    const muse = this.store.getMuse(museId);
+    if (!muse) throw new Error('Muse 不存在');
+    let win = this.windows.get(museId);
+    if (win && !win.isDestroyed()) return win;
+    win = new BrowserWindow({
+      width: 1180, height: 860, show: false,
+      title: `${muse.name} · Muse 网页`,
+      backgroundColor: '#f8fafc',
+      ...(fs.existsSync(ICON_PATH) ? { icon: ICON_PATH } : {}),
+      autoHideMenuBar: true,
+      webPreferences: {
+        partition: muse.partition,
+        contextIsolation: true,
+        nodeIntegration: false,
+        backgroundThrottling: false // 隐藏时也保持页面运行，保证能收到回复
+      }
+    });
+    win.on('close', e => {
+      if (!this.quitting) { e.preventDefault(); win.hide(); }
+    });
+    win.on('closed', () => {
+      this.windows.delete(museId);
+      for (const k of this.netRequests.keys()) {
+        if (k.startsWith(museId + ':')) this.netRequests.delete(k);
+      }
+    });
+    win.webContents.setWindowOpenHandler(() => {
+      return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true, webPreferences: { partition: muse.partition } } };
+    });
+    win.webContents.on('console-message', (e, level, message) => {
+      const msg = (e && e.message) || message || '';
+      if (typeof msg === 'string' && msg.startsWith('__MUSEPP_PICK__')) {
+        try {
+          const data = JSON.parse(msg.slice('__MUSEPP_PICK__'.length));
+          this.emit('muse:picked', { museId, ...data });
+        } catch {}
+      }
+    });
+    win.webContents.on('did-finish-load', () => {
+      this.emit('muse:status', { museId, loaded: true });
+      setTimeout(() => this.syncProfile(museId), 2000);
+      setTimeout(() => this.syncProfile(museId), 6000);
+    });
+    win.webContents.on('did-navigate-in-page', () => {
+      setTimeout(() => this.syncProfile(museId), 2000);
+    });
+    this._attachNetworkObserver(museId, win);
+    win.loadURL(muse.url).catch(err => this.emit('muse:status', { museId, loaded: false, error: err.message }));
+    this.windows.set(museId, win);
+    return win;
+  }
+
+  _attachNetworkObserver(museId, win) {
+    try {
+      const dbg = win.webContents.debugger;
+      if (!dbg.isAttached()) dbg.attach('1.3');
+      dbg.sendCommand('Network.enable').catch(() => {});
+      dbg.on('message', async (_event, method, params) => {
+        if (win.isDestroyed()) return;
+        const key = `${museId}:${params.requestId}`;
+        if (method === 'Network.responseReceived') {
+          const url = (params.response && params.response.url) || '';
+          const mime = (params.response && params.response.mimeType) || '';
+          if (/(?:json|graphql)/i.test(mime) || /graphql|api\/|quota|usage|token|billing|account|profile/i.test(url)) {
+            this.netRequests.set(key, url);
+          }
+        } else if (method === 'Network.loadingFinished') {
+          const url = this.netRequests.get(key);
+          if (!url) return;
+          this.netRequests.delete(key);
+          try {
+            const body = await dbg.sendCommand('Network.getResponseBody', { requestId: params.requestId });
+            if (!body || !body.body || body.body.length > 512 * 1024) return;
+            const raw = body.base64Encoded ? Buffer.from(body.body, 'base64').toString('utf8') : body.body;
+            let text = raw.trim();
+            if (text.startsWith('for (;;);')) text = text.slice(9).trim();
+            if (!text.startsWith('{') && !text.startsWith('[')) return;
+            const json = JSON.parse(text);
+            const found = extractFromNetworkJson(json);
+            await this._applyProfilePatch(museId, win, found);
+          } catch {}
+        } else if (method === 'Network.loadingFailed') {
+          this.netRequests.delete(key);
+        }
+      });
+    } catch {}
+  }
+
+  async _fetchImageAsDataUrl(win, url) {
+    if (!url || !/^https?:\/\//i.test(url) || win.isDestroyed()) return '';
+    try {
+      const ses = win.webContents.session;
+      const res = typeof ses.fetch === 'function' ? await ses.fetch(url) : await fetch(url);
+      if (!res.ok) return '';
+      const ct = (res.headers.get('content-type') || 'image/png').split(';')[0].trim();
+      if (!ct.startsWith('image/')) return '';
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (!buf.length || buf.length > 512 * 1024) return '';
+      return `data:${ct};base64,${buf.toString('base64')}`;
+    } catch {
+      return '';
+    }
+  }
+
+  async _applyProfilePatch(museId, win, { usageInfo, avatarUrl, avatarDataUrl }, forceAvatar = false) {
+    const muse = this.store.getMuse(museId);
+    if (!muse) return false;
+    const patch = {};
+    let changed = false;
+
+    if (usageInfo && usageInfo.text) {
+      const prevText = muse.usageText || '';
+      const prevPct = muse.usageInfo ? muse.usageInfo.percent : null;
+      if (usageInfo.text !== prevText || usageInfo.percent !== prevPct) {
+        patch.usageText = usageInfo.text;
+        patch.usageInfo = usageInfo;
+        changed = true;
+      }
+    }
+
+    const canUpdateAvatar = forceAvatar || muse.avatarSource !== 'manual';
+    if (canUpdateAvatar) {
+      let dataUrl = avatarDataUrl || '';
+      if (!dataUrl && avatarUrl) dataUrl = await this._fetchImageAsDataUrl(win, avatarUrl);
+      if (dataUrl && dataUrl.startsWith('data:image/') && dataUrl !== muse.avatar) {
+        patch.avatar = dataUrl;
+        patch.avatarSource = 'auto';
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.store.updateMuse(museId, patch);
+      this.emit('muse:updated', { ...this.store.getMuse(museId), loaded: this.isLoaded(museId) });
+    }
+    return changed;
+  }
+
+  show(museId) {
+    const win = this.ensureWindow(museId);
+    win.show();
+    win.focus();
+  }
+
+  reload(museId, url) {
+    const win = this.ensureWindow(museId);
+    if (url) win.loadURL(url); else win.reload();
+  }
+
+  async logout(museId) {
+    const muse = this.store.getMuse(museId);
+    const win = this.ensureWindow(museId);
+    await win.webContents.session.clearStorageData();
+    win.loadURL(muse.url);
+  }
+
+  destroy(museId) {
+    const win = this.windows.get(museId);
+    if (win && !win.isDestroyed()) { win.removeAllListeners('close'); win.destroy(); }
+    this.windows.delete(museId);
+  }
+
+  async _exec(museId, code) {
+    const win = this.ensureWindow(museId);
+    const wc = win.webContents;
+    if (wc.isLoading()) await new Promise(r => wc.once('did-stop-loading', r));
+    await wc.executeJavaScript(PAGE_HELPERS, true);
+    return wc.executeJavaScript(code, true);
+  }
+
+  _sel(museId) {
+    const muse = this.store.getMuse(museId);
+    return JSON.stringify({ ...this.store.data.settings.defaultSelectors, ...pickNonEmpty(muse.selectors) });
+  }
+
+  async startPicker(museId, mode) {
+    this.show(museId);
+    await this._exec(museId, PICKER_SCRIPT(mode));
+  }
+
+  async testSelectors(museId) {
+    const sel = this._sel(museId);
+    return this._exec(museId, `(() => {
+      const s = ${sel};
+      const snap = window.__musepp.snapshot(s, '');
+      const pulled = window.__musepp.pullLatest(s, '');
+      const input = !!window.__musepp.focusAndClear(s).ok;
+      const av = window.__musepp.avatar(s);
+      return {
+        input,
+        messages: snap.count,
+        lastText: snap.lastText.slice(0, 200),
+        universalText: (pulled && pulled.text ? pulled.text : '').slice(0, 200),
+        universalSource: pulled ? pulled.source : 'none',
+        generating: snap.generating,
+        usage: window.__musepp.usage(s),
+        hasAvatar: !!av
+      };
+    })()`);
+  }
+
+  /** 手动拉取网页中最新一条 AI 回复（抢救未同步的历史/中断消息） */
+  async pullLatestReply(museId, anchorText = '') {
+    this.ensureWindow(museId);
+    const sel = this._sel(museId);
+    return this._exec(
+      museId,
+      `window.__musepp.pullLatest(${sel}, ${JSON.stringify(anchorText)})`
+    );
+  }
+
+  async syncProfile(museId, { forceAvatar = false } = {}) {
+    const muse = this.store.getMuse(museId);
+    if (!muse) return { ok: false, error: 'Muse 不存在' };
+    const win = this.windows.get(museId);
+    if (!win || win.isDestroyed()) return { ok: false, error: '网页窗口尚未打开' };
+    try {
+      const sel = this._sel(museId);
+      const result = await this._exec(museId, `(() => {
+        const s = ${sel};
+        return { usage: window.__musepp.usage(s), avatar: window.__musepp.avatar(s) };
+      })()`);
+      const usageInfo = result && result.usage ? parseUsageText(result.usage) : null;
+      const avatarDataUrl = result && result.avatar && result.avatar.dataUrl ? result.avatar.dataUrl : '';
+      const avatarUrl = result && result.avatar && result.avatar.url ? result.avatar.url : '';
+      await this._applyProfilePatch(museId, win, { usageInfo, avatarUrl, avatarDataUrl }, forceAvatar);
+      const latest = this.store.getMuse(museId);
+      return {
+        ok: true,
+        avatarUpdated: !!latest.avatar && (forceAvatar || !!avatarDataUrl || !!avatarUrl),
+        hasAvatar: !!latest.avatar,
+        usageText: latest.usageText || '',
+        usageInfo: latest.usageInfo || null
+      };
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+  }
+
+  async refreshUsage(museId) { return this.syncProfile(museId); }
+
+  refreshAllUsage() {
+    for (const id of this.windows.keys()) this.syncProfile(id);
+  }
+
+  isBusy(museId) { return this.busy.has(museId); }
+
+  ask(museId, text, { onProgress } = {}) {
+    const prev = this.queues.get(museId) || Promise.resolve();
+    const job = prev.catch(() => {}).then(() => this._ask(museId, text, onProgress));
+    this.queues.set(museId, job);
+    return job;
+  }
+
+  async _ask(museId, text, onProgress) {
+    const settings = this.store.data.settings;
+    const sel = this._sel(museId);
+    this.busy.add(museId);
+    this.emit('muse:busy', { museId, busy: true });
+    try {
+      const win = this.ensureWindow(museId);
+      const wc = win.webContents;
+
+      // 等待输入框渲染完成（最多 10 秒，避免刚启动时 SPA 未水合就报错）
+      let focus = { ok: false, error: '未找到输入框，请在 Muse 设置中拾取“输入框”选择器' };
+      const inputDeadline = Date.now() + 10000;
+      while (Date.now() < inputDeadline) {
+        if (wc.isDestroyed()) throw new Error('Muse 窗口已关闭');
+        try {
+          focus = await this._exec(museId, `window.__musepp.focusAndClear(${sel})`);
+          if (focus && focus.ok) break;
+        } catch {}
+        await sleep(500);
+      }
+      if (!focus || !focus.ok) throw new Error((focus && focus.error) || '未找到输入框，请在 Muse 设置中拾取“输入框”选择器');
+
+      // 发送前记录快照与聊天列基线文本
+      const before = await this._exec(museId, `window.__musepp.snapshot(${sel}, '')`);
+      await this._exec(museId, `window.__musepp.captureBaseline(${sel})`);
+
+      wc.focus();
+      await wc.insertText(text);
+      await sleep(400);
+
+      const typed = await this._exec(museId, `window.__musepp.inputText(${sel})`);
+      if (!typed || typed.length < Math.min(10, text.length) / 2) throw new Error('文本未能写入输入框，请检查“输入框”选择器');
+
+      const clicked = await this._exec(museId, `window.__musepp.clickSend(${sel})`);
+      if (!clicked) {
+        wc.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
+        wc.sendInputEvent({ type: 'char', keyCode: '\r' });
+        wc.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
+      }
+
+      // 轮询等待：出现新回复（跳过思考态/回显），且内容稳定、不再生成
+      const deadline = Date.now() + settings.replyTimeoutSec * 1000;
+      const sentHead = text.trim().slice(0, 60);
+      const sentJson = JSON.stringify(text);
+      let lastText = '';
+      let stableSince = 0;
+      let started = false;
+      while (Date.now() < deadline) {
+        await sleep(800);
+        if (wc.isDestroyed()) throw new Error('Muse 窗口已关闭');
+        let snap;
+        try { snap = await this._exec(museId, `window.__musepp.snapshot(${sel}, ${sentJson})`); } catch { continue; }
+        if (!snap || !snap.lastText || snap.thinking) continue;
+        const isEcho = sentHead && snap.lastText.startsWith(sentHead);
+        if (isEcho) continue;
+        const isNew = snap.source === 'anchor' || snap.source === 'diff'
+          || snap.count > before.count
+          || snap.lastText !== before.lastText;
+        if (!isNew) continue;
+        started = true;
+        if (snap.lastText !== lastText) {
+          lastText = snap.lastText;
+          stableSince = Date.now();
+          onProgress && onProgress(lastText);
+        } else if (!snap.generating && Date.now() - stableSince >= settings.stableMs) {
+          break;
+        }
+      }
+      if (!started) throw new Error('等待回复超时：未检测到新回复，可点击“拉取最新回复”或在设置中拾取“AI 回复”选择器');
+
+      const muse = this.store.getMuse(museId);
+      this.store.updateMuse(museId, { stats: {
+        sentChars: (muse.stats?.sentChars || 0) + text.length,
+        recvChars: (muse.stats?.recvChars || 0) + lastText.length,
+        tasks: (muse.stats?.tasks || 0) + 1 } });
+      this.emit('muse:updated', { ...this.store.getMuse(museId), loaded: this.isLoaded(museId) });
+      this.syncProfile(museId);
+      return { text: lastText, timeout: Date.now() >= deadline };
+    } finally {
+      try { await this._exec(museId, `window.__musepp && window.__musepp.clearBaseline && window.__musepp.clearBaseline()`); } catch {}
+      this.busy.delete(museId);
+      this.emit('muse:busy', { museId, busy: false });
+    }
+  }
+
+  shutdown() {
+    this.quitting = true;
+    clearInterval(this._usageTimer);
+  }
+}
+
+function pickNonEmpty(obj = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) if (v) out[k] = v;
+  return out;
+}
+
+module.exports = { MuseManager };
