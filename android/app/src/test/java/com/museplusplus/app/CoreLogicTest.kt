@@ -32,6 +32,30 @@ class CoreLogicTest {
         assertEquals(12.0, en!!.getDouble("percent"), 0.01)
         assertEquals("12月30日", en.getString("resetText"))
         assertTrue(en.getString("text").contains("4.4 亿个词元"))
+
+        // 真实 muse.ai 两层弹窗文案（含 \u00a0 不间断空格）
+        val twoFull = MuseProfile.parseUsageText("使用情况 免费版 周限额重置时间：12月28日 已使用 100% 额外的使用额度 从不过期 已使用 0%（剩余 309\u00a0亿个词元） 升级")
+        assertNotNull(twoFull)
+        assertTrue(twoFull!!.getBoolean("extra"))
+        assertEquals(0.0, twoFull.getDouble("percent"), 0.01)
+        assertEquals("12月28日", twoFull.getString("resetText"))
+        assertEquals("额外 0% · 余 309 亿个词元", twoFull.getString("text"))
+
+        val twoPartial = MuseProfile.parseUsageText("使用情况 免费版 周限额重置时间：12月30日 已使用 12% 额外的使用额度 从不过期 已使用 0%（剩余 309\u00a0亿个词元）")
+        assertNotNull(twoPartial)
+        assertFalse(twoPartial!!.getBoolean("extra"))
+        assertEquals(12.0, twoPartial.getDouble("percent"), 0.01)
+        assertEquals("12月30日", twoPartial.getString("resetText"))
+        assertEquals("已用 12% · 余 309 亿个词元 · 12月30日", twoPartial.getString("text"))
+
+        // 多行 NDJSON + 数字型 Unix 时间戳重置日期 + 两层 JSON 合并
+        val ndjson = "for (;;);\n{\"ok\":true}\n{\"data\":{\"weeklyQuota\":{\"usedPercent\":100,\"resetTime\":1798444800},\"extraUsage\":{\"usedPercent\":0,\"remainingTokens\":30900000000}}}"
+        val ndInfo = MuseProfile.extractFromNetworkText(ndjson).first
+        assertNotNull(ndInfo)
+        assertTrue(ndInfo!!.getBoolean("extra"))
+        assertEquals(0.0, ndInfo.getDouble("percent"), 0.01)
+        assertEquals("12月28日", ndInfo.getString("resetText"))
+        assertEquals("额外 0% · 余 309 亿个词元", ndInfo.getString("text"))
     }
 
     @Test

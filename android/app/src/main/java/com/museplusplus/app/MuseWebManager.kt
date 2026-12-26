@@ -44,6 +44,7 @@ class MuseWebManager(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val webViews = ConcurrentHashMap<String, WebView>()
     private val mutexes = ConcurrentHashMap<String, Mutex>()
+    private val syncMutexes = ConcurrentHashMap<String, Mutex>()
     private val busySet = ConcurrentHashMap.newKeySet<String>()
     private var currentForegroundId: String? = null
 
@@ -110,6 +111,21 @@ class MuseWebManager(
                     emit("muse:picked", data)
                 } catch (_: Exception) {}
             }
+
+            @JavascriptInterface
+            fun onUsagePayload(kind: String, raw: String) {
+                if (raw.isBlank()) return
+                try {
+                    val usageInfo = if (kind == "net") {
+                        MuseProfile.extractFromNetworkText(raw).first
+                    } else {
+                        MuseProfile.parseUsageText(raw)
+                    }
+                    if (usageInfo != null && usageInfo.optString("text").isNotEmpty()) {
+                        applyUsagePatch(museId, usageInfo)
+                    }
+                } catch (_: Exception) {}
+            }
         }, "MuseppPickerBridge")
 
         wv.webViewClient = object : WebViewClient() {
@@ -117,8 +133,12 @@ class MuseWebManager(
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 emit("muse:status", JSONObject().put("museId", museId).put("loaded", true))
-                mainHandler.postDelayed({ syncProfileAsync(museId) }, 2000)
-                mainHandler.postDelayed({ syncProfileAsync(museId) }, 6000)
+                mainHandler.postDelayed({ syncProfileAsync(museId, false) }, 2000)
+                mainHandler.postDelayed({
+                    val m = store.getMuse(museId)
+                    val needProbe = m != null && m.optString("usageText").isEmpty() && currentForegroundId != museId
+                    syncProfileAsync(museId, needProbe)
+                }, 6000)
             }
         }
         wv.webChromeClient = object : WebChromeClient() {
@@ -288,10 +308,27 @@ class MuseWebManager(
         return try { JSONObject(raw) } catch (_: Exception) { JSONObject().put("text", "").put("source", "none") }
     }
 
-    private fun syncProfileAsync(museId: String) {
+    private fun applyUsagePatch(museId: String, usageInfo: JSONObject) {
+        val muse = store.getMuse(museId) ?: return
+        val newText = usageInfo.optString("text")
+        if (newText.isEmpty()) return
+        val prevText = muse.optString("usageText")
+        val prevPct = muse.optJSONObject("usageInfo")?.opt("percent")
+        val newPct = usageInfo.opt("percent")
+        if (newText != prevText || newPct != prevPct) {
+            val patch = JSONObject()
+                .put("usageText", newText)
+                .put("usageInfo", usageInfo)
+            val updated = store.updateMuse(museId, patch)
+            updated?.put("loaded", isLoaded(museId))
+            updated?.let { emit("muse:updated", it) }
+        }
+    }
+
+    private fun syncProfileAsync(museId: String, allowUiProbe: Boolean = false) {
         Thread {
             try {
-                kotlinx.coroutines.runBlocking { syncProfile(museId, false) }
+                kotlinx.coroutines.runBlocking { syncProfile(museId, false, allowUiProbe) }
             } catch (_: Exception) {}
         }.start()
     }
@@ -320,56 +357,136 @@ class MuseWebManager(
         }
     }
 
-    suspend fun syncProfile(museId: String, forceAvatar: Boolean = false): JSONObject {
-        val muse = store.getMuse(museId) ?: return JSONObject().put("ok", false).put("error", "Muse 不存在")
-        if (!webViews.containsKey(museId)) {
-            return JSONObject().put("ok", false).put("error", "请先打开该账号网页完成登录")
-        }
-        return try {
-            val sel = mergedSelectors(museId).toString()
-            val raw = execHelper(
-                museId,
-                "(() => { const s = $sel; return { usage: window.__musepp.usage(s), avatar: window.__musepp.avatar(s) }; })()"
-            )
-            val res = JSONObject(raw)
-            val usageRaw = res.optString("usage", "")
-            val usageInfo = if (usageRaw.isNotEmpty()) MuseProfile.parseUsageText(usageRaw) else null
-            val avObj = res.optJSONObject("avatar")
-            var dataUrl = avObj?.optString("dataUrl", "") ?: ""
-            if (dataUrl.isEmpty()) {
-                val avUrl = avObj?.optString("url", "") ?: ""
-                if (avUrl.isNotEmpty()) dataUrl = fetchAvatarAsDataUrl(museId, avUrl)
+    private suspend fun waitPageHydrated(museId: String) {
+        val deadline = System.currentTimeMillis() + 6000L
+        while (System.currentTimeMillis() < deadline) {
+            val ready = try {
+                evalJs(
+                    museId,
+                    "String(!!(document.querySelector('[data-testid=\"hatch-dock-more\"], textarea, [contenteditable=\"true\"]') || (document.body && (document.body.innerText || '').trim().length > 40)))"
+                )
+            } catch (_: Exception) {
+                ""
             }
+            if (ready == "true") break
+            delay(350)
+        }
+    }
 
-            val patch = JSONObject()
-            var changed = false
-            if (usageInfo != null && usageInfo.optString("text").isNotEmpty()) {
-                if (usageInfo.optString("text") != muse.optString("usageText")) {
-                    patch.put("usageText", usageInfo.optString("text"))
-                    patch.put("usageInfo", usageInfo)
-                    changed = true
+    private suspend fun probeUsageViaSettings(museId: String, sel: String): String {
+        val existing = try { evalJs(museId, "window.__musepp.usage($sel)") } catch (_: Exception) { "" }
+        if (existing.isNotEmpty() && Regex("""(?:\d+\s*%|词元|tokens?)""", RegexOption.IGNORE_CASE).containsMatchIn(existing)) {
+            return existing
+        }
+        val alreadyOpen = try { evalJs(museId, "String(window.__musepp.hasSettingsDialog())") == "true" } catch (_: Exception) { false }
+        var opened = alreadyOpen
+        if (!opened) {
+            val step1 = try { evalJs(museId, "window.__musepp.openSettingsMenu()") } catch (_: Exception) { "none" }
+            if (step1 == "dialog") {
+                opened = true
+            } else if (step1 == "menu") {
+                delay(400)
+                val step2 = try { evalJs(museId, "window.__musepp.clickSettingsMenuItem()") } catch (_: Exception) { "false" }
+                opened = step2 == "true"
+                if (!opened) {
+                    try { evalJs(museId, "window.__musepp.closeSettings()") } catch (_: Exception) {}
                 }
             }
-            val canUpdateAv = forceAvatar || muse.optString("avatarSource") != "manual"
-            if (canUpdateAv && dataUrl.startsWith("data:image/") && dataUrl != muse.optString("avatar")) {
-                patch.put("avatar", dataUrl)
-                patch.put("avatarSource", "auto")
-                changed = true
+        }
+        if (!opened) return ""
+        var text = ""
+        val deadline = System.currentTimeMillis() + 4000L
+        while (System.currentTimeMillis() < deadline) {
+            delay(250)
+            text = try { evalJs(museId, "window.__musepp.usage($sel)") } catch (_: Exception) { "" }
+            if (text.isNotEmpty() && Regex("""(?:\d+\s*%|词元|tokens?)""", RegexOption.IGNORE_CASE).containsMatchIn(text)) break
+        }
+        if (!alreadyOpen) {
+            try { evalJs(museId, "window.__musepp.closeSettings()") } catch (_: Exception) {}
+        }
+        return text
+    }
+
+    suspend fun syncProfile(museId: String, forceAvatar: Boolean = false, allowUiProbe: Boolean = false): JSONObject {
+        val lock = syncMutexes.getOrPut(museId) { Mutex() }
+        return lock.withLock {
+            val muse = store.getMuse(museId) ?: return@withLock JSONObject().put("ok", false).put("error", "Muse 不存在")
+            if (!webViews.containsKey(museId)) {
+                return@withLock JSONObject().put("ok", false).put("error", "请先打开该账号网页完成登录")
             }
-            if (changed) {
-                val updated = store.updateMuse(museId, patch)
-                updated?.put("loaded", true)
-                updated?.let { emit("muse:updated", it) }
+            try {
+                waitPageHydrated(museId)
+                val sel = mergedSelectors(museId).toString()
+                val raw = execHelper(
+                    museId,
+                    "(() => { const s = $sel; return { usage: window.__musepp.usage(s), usageNet: window.__musepp.usageNet(), avatar: window.__musepp.avatar(s) }; })()"
+                )
+                val res = JSONObject(raw)
+                val usageRaw = res.optString("usage", "")
+                var usageInfo = if (usageRaw.isNotEmpty()) MuseProfile.parseUsageText(usageRaw) else null
+                var netAvatarUrl = ""
+                if (usageInfo == null || usageInfo.isNull("percent")) {
+                    val netRaw = res.optString("usageNet", "")
+                    if (netRaw.isNotEmpty()) {
+                        val (netUsage, netAv) = MuseProfile.extractFromNetworkText(netRaw)
+                        if (netUsage != null) usageInfo = netUsage
+                        if (netAv.isNotEmpty()) netAvatarUrl = netAv
+                    }
+                }
+
+                val avObj = res.optJSONObject("avatar")
+                var dataUrl = avObj?.optString("dataUrl", "") ?: ""
+                if (dataUrl.isEmpty()) {
+                    val avUrl = (avObj?.optString("url", "") ?: "").ifEmpty { netAvatarUrl }
+                    if (avUrl.isNotEmpty()) dataUrl = fetchAvatarAsDataUrl(museId, avUrl)
+                }
+
+                // 仍未拿到额度或用户显式点击“同步”时，在不干扰发送任务的情况下通过设置弹窗读取
+                val needProbe = (usageInfo == null || usageInfo.isNull("percent")) || allowUiProbe
+                val canProbe = !isBusy(museId) && (currentForegroundId != museId || allowUiProbe)
+                if (needProbe && canProbe) {
+                    val probedText = probeUsageViaSettings(museId, sel)
+                    if (probedText.isNotEmpty()) {
+                        val probedInfo = MuseProfile.parseUsageText(probedText)
+                        if (probedInfo != null && (!probedInfo.isNull("percent") || usageInfo == null)) {
+                            usageInfo = probedInfo
+                        }
+                    }
+                }
+
+                val patch = JSONObject()
+                var changed = false
+                val uInfo = usageInfo
+                if (uInfo != null && uInfo.optString("text").isNotEmpty()) {
+                    val prevText = muse.optString("usageText")
+                    val prevPct = muse.optJSONObject("usageInfo")?.opt("percent")
+                    if (uInfo.optString("text") != prevText || uInfo.opt("percent") != prevPct) {
+                        patch.put("usageText", uInfo.optString("text"))
+                        patch.put("usageInfo", uInfo)
+                        changed = true
+                    }
+                }
+                val canUpdateAv = forceAvatar || muse.optString("avatarSource") != "manual"
+                if (canUpdateAv && dataUrl.startsWith("data:image/") && dataUrl != muse.optString("avatar")) {
+                    patch.put("avatar", dataUrl)
+                    patch.put("avatarSource", "auto")
+                    changed = true
+                }
+                if (changed) {
+                    val updated = store.updateMuse(museId, patch)
+                    updated?.put("loaded", true)
+                    updated?.let { emit("muse:updated", it) }
+                }
+                val latest = store.getMuse(museId) ?: muse
+                JSONObject().apply {
+                    put("ok", true)
+                    put("hasAvatar", latest.optString("avatar").isNotEmpty())
+                    put("usageText", latest.optString("usageText"))
+                    put("usageInfo", latest.opt("usageInfo") ?: JSONObject.NULL)
+                }
+            } catch (e: Exception) {
+                JSONObject().put("ok", false).put("error", e.message ?: "同步失败")
             }
-            val latest = store.getMuse(museId) ?: muse
-            JSONObject().apply {
-                put("ok", true)
-                put("hasAvatar", latest.optString("avatar").isNotEmpty())
-                put("usageText", latest.optString("usageText"))
-                put("usageInfo", latest.opt("usageInfo") ?: JSONObject.NULL)
-            }
-        } catch (e: Exception) {
-            JSONObject().put("ok", false).put("error", e.message ?: "同步失败")
         }
     }
 
@@ -470,7 +587,7 @@ class MuseWebManager(
     companion object {
         private val PAGE_HELPERS = """
 (() => {
-  if (window.__musepp && window.__musepp.v === 6) return;
+  if (window.__musepp && window.__musepp.v === 8) return;
   const visible = el => {
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
@@ -629,9 +746,152 @@ class MuseWebManager(
     if (sel) return qsa(sel).some(visible);
     return STOP_CANDIDATES.some(c => qsa(c).some(visible)) || qsa('button').some(b => visible(b) && /^(停止|停止生成|Stop|Stop generating)$/i.test(textOf(b)));
   }
-  const USAGE_RE = /(?:额外\s*\d|已用\s*\d|剩余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:词元|token)|余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:词元|token)|\d+\s*%\s*(?:used|left|remaining)|[\d.,]+\s*[bmk]?\s*(?:muse\s+)?tokens?\s*(?:left|remaining|used))/i;
+  const USAGE_RE = /(?:额外的使用额度|额外使用额度|周限额重置时间|使用情况|额外\s*\d|已使用\s*\d|已用\s*\d|剩余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:muse\s+)?(?:词元|token)|余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:muse\s+)?(?:词元|token)|weekly\s+limit|extra\s+usage|tokens?\s+remaining|\d+\s*%\s*(?:used|left|remaining)|[\d.,]+\s*[bmk]?\s*(?:muse\s+)?tokens?\s*(?:left|remaining|used))/i;
+  const USAGE_NET_KW_RE = /(?:quota|allowance|entitlement|weekly_limit|extra_usage|overage|used_percent|percent_used|remaining_tokens|token_usage|usage_limit|reset_time|reset_at|周限额|额外的使用额度|词元)/i;
+  const USAGE_API_RE = /(?:graphql|trpc|\/api\/|quota|usage|token|billing|account|profile|settings|entitlement|subscription|plan)/i;
+  const USAGE_API_SKIP_RE = /(?:\/api\/falco|marketing\/.*pixel|\/og-metadata)/i;
+
+  function notifyUsage(kind, raw) {
+    try {
+      if (window.MuseppPickerBridge && window.MuseppPickerBridge.onUsagePayload) {
+        window.MuseppPickerBridge.onUsagePayload(kind, raw);
+      }
+    } catch {}
+  }
+
+  function installNetUsageHook() {
+    if (window.__museppNetHooked) return;
+    window.__museppNetHooked = true;
+    const emitNet = raw => {
+      try {
+        if (!raw || raw.length > 2 * 1024 * 1024 || !USAGE_NET_KW_RE.test(raw)) return;
+        window.__museppNetUsage = raw;
+        const sig = raw.length + ':' + raw.slice(0, 80);
+        if (window.__museppLastNetSig === sig) return;
+        window.__museppLastNetSig = sig;
+        notifyUsage('net', raw.slice(0, 260000));
+      } catch {}
+    };
+    const origFetch = window.fetch;
+    if (origFetch) {
+      window.fetch = async function(...args) {
+        const url = String((args[0] && args[0].url) || args[0] || '');
+        const res = await origFetch.apply(this, args);
+        try {
+          if (USAGE_API_RE.test(url) && !USAGE_API_SKIP_RE.test(url)) {
+            res.clone().text().then(emitNet).catch(() => {});
+          }
+        } catch {}
+        return res;
+      };
+    }
+    const oo = XMLHttpRequest.prototype.open, os = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(m, u, ...r) { this.__museppUrl = String(u || ''); return oo.call(this, m, u, ...r); };
+    XMLHttpRequest.prototype.send = function(...r) {
+      this.addEventListener('load', () => {
+        try {
+          if (USAGE_API_RE.test(this.__museppUrl || '') && !USAGE_API_SKIP_RE.test(this.__museppUrl || '')) {
+            if (typeof this.responseText === 'string') emitNet(this.responseText);
+          }
+        } catch {}
+      });
+      return os.call(this, ...r);
+    };
+  }
+
+  function scanSsrUsage() {
+    if (window.__museppSsrScanned) return window.__museppSsrUsage || '';
+    window.__museppSsrScanned = true;
+    try {
+      for (const sc of qsa('script[type="application/json"]')) {
+        const txt = sc.textContent || '';
+        if (txt.length > 20 && txt.length < 3 * 1024 * 1024 && USAGE_NET_KW_RE.test(txt)) {
+          window.__museppSsrUsage = txt;
+          return txt;
+        }
+      }
+    } catch {}
+    return '';
+  }
+
+  function extractUsageCardText(root = document) {
+    for (const el of qsa('h1, h2, h3, h4, div, span, p', root)) {
+      if (!visible(el)) continue;
+      if (!/^(?:使用情况|Usage)$/i.test(norm(textOf(el)))) continue;
+      let cur = el.parentElement;
+      for (let i = 0; i < 3 && cur && cur !== document.body; i++) {
+        const ct = textOf(cur);
+        if (ct.length >= 16 && ct.length <= 500 && /(?:已使用|已用|used|剩余|remaining|词元|tokens?|%)/i.test(ct)) {
+          return ct.replace(/\s+/g, ' ').trim().slice(0, 400);
+        }
+        cur = cur.parentElement;
+      }
+    }
+    const cards = [];
+    for (const el of qsa('div, section, article', root)) {
+      if (!visible(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 120 || r.height < 36) continue;
+      const t = textOf(el);
+      if (t.length < 16 || t.length > 520) continue;
+      if (/(?:使用情况|周限额|额外的使用额度|Weekly limit|Extra usage)/i.test(t) && /(?:\d+\s*%|词元|tokens?)/i.test(t)) {
+        cards.push(t.replace(/\s+/g, ' ').trim());
+      }
+    }
+    if (cards.length) { cards.sort((a, b) => a.length - b.length); return cards[0].slice(0, 400); }
+    return '';
+  }
+
+  function dispatchClick(el) {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    const o = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0 };
+    el.dispatchEvent(new PointerEvent('pointerdown', { ...o, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+    el.dispatchEvent(new MouseEvent('mousedown', o));
+    el.dispatchEvent(new PointerEvent('pointerup', { ...o, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+    el.dispatchEvent(new MouseEvent('mouseup', o));
+    el.click();
+    return true;
+  }
+
+  function closeSettingsDialog() {
+    const dialog = document.querySelector('[role="dialog"], [aria-modal="true"]');
+    if (dialog) {
+      const btn = Array.from(dialog.querySelectorAll('button, [role="button"]')).find(b => visible(b) && /^(?:关闭|Close|Dismiss)$/i.test(((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).trim()));
+      if (btn) { dispatchClick(btn); return true; }
+    }
+    (dialog || document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }));
+    return true;
+  }
+
+  function installDomUsageObserver() {
+    if (window.__museppDomObs || !document.body) return;
+    let timer = null;
+    const check = () => {
+      try {
+        const dialog = document.querySelector('[role="dialog"], [aria-modal="true"]');
+        if (!dialog || !visible(dialog)) return;
+        const txt = extractUsageCardText(dialog);
+        if (txt && txt !== window.__museppLastDomUsage) {
+          window.__museppLastDomUsage = txt;
+          notifyUsage('dom', txt);
+        }
+      } catch {}
+    };
+    const obs = new MutationObserver(() => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(check, 600);
+    });
+    obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+    window.__museppDomObs = obs;
+  }
+
+  installNetUsageHook();
+  installDomUsageObserver();
+
   window.__musepp = {
-    v: 6,
+    v: 8,
     captureBaseline(sel) { window.__museppBaseline = new Set(extractBlocks(findInput(sel.input))); return window.__museppBaseline.size; },
     clearBaseline() { window.__museppBaseline = null; },
     focusAndClear(sel) {
@@ -713,37 +973,134 @@ class MuseWebManager(
       return { text: blocks.length ? blocks[blocks.length - 1] : '', source: blocks.length ? 'column' : 'none' };
     },
     usage(sel) {
-      if (sel.usage) return qsa(sel.usage).map(textOf).filter(Boolean).join(' · ').slice(0, 140);
+      if (sel.usage) return qsa(sel.usage).map(textOf).filter(Boolean).join(' · ').slice(0, 240);
+      const card = extractUsageCardText(document);
+      if (card) return card;
       const list = [];
-      for (const el of qsa('span, div, p, a, button, small')) {
-        if (!visible(el) || el.children.length > 3) continue;
+      for (const el of qsa('span, div, p, a, button, small, label, section')) {
+        if (!visible(el) || el.children.length > 12) continue;
+        if (el.closest('article') && !el.closest('[role="dialog"]')) continue;
         const t = textOf(el);
-        if (t.length >= 4 && t.length <= 100 && USAGE_RE.test(t)) list.push(t);
+        if (t.length >= 4 && t.length <= 280 && USAGE_RE.test(t)) list.push(t);
       }
       return list.sort((a, b) => a.length - b.length)[0] || '';
     },
+    usageNet() { return window.__museppNetUsage || scanSsrUsage() || ''; },
+    hasSettingsDialog() {
+      const d = document.querySelector('[role="dialog"], [aria-modal="true"]');
+      return !!(d && visible(d));
+    },
+    openSettingsMenu() {
+      const dock = document.querySelector('[data-testid="hatch-dock-more"]')
+        || qsa('button, [role="button"]').find(el => visible(el) && /^(?:设置|Settings)$/i.test((el.getAttribute('aria-label') || el.getAttribute('title') || '').trim()));
+      if (!dock) return 'none';
+      dispatchClick(dock);
+      return document.querySelector('[role="dialog"], [aria-modal="true"]') ? 'dialog' : 'menu';
+    },
+    clickSettingsMenuItem() {
+      if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return 'true';
+      const item = qsa('[role="menuitem"]').find(el => visible(el) && /^(?:设置|Settings)/i.test(textOf(el)));
+      if (!item) return 'false';
+      dispatchClick(item);
+      return 'true';
+    },
+    closeSettings() { return closeSettingsDialog(); },
     avatar(sel) {
+      const isNonBlank = (ctx, size) => {
+        try {
+          const data = ctx.getImageData(0, 0, size, size).data;
+          let nonEmpty = 0, bright = 0;
+          for (let i = 0; i < data.length; i += 16) {
+            if (data[i + 3] > 16) { nonEmpty++; bright += data[i] + data[i + 1] + data[i + 2]; }
+          }
+          return nonEmpty > 8 && bright > 0;
+        } catch { return true; }
+      };
+      const drawCover = (media, w, h, outSize = 128) => {
+        const c = document.createElement('canvas'); c.width = outSize; c.height = outSize;
+        const ctx = c.getContext('2d');
+        const side = Math.min(w, h);
+        ctx.drawImage(media, Math.max(0, (w - side) / 2), Math.max(0, (h - side) / 2), side, side, 0, 0, outSize, outSize);
+        if (!isNonBlank(ctx, outSize)) return '';
+        const url = c.toDataURL('image/png');
+        return url && url.length > 300 ? url : '';
+      };
       const read = el => {
         if (!el) return null;
-        if (el.tagName === 'IMG') { const s = el.currentSrc || el.src || ''; return /^data:image\//i.test(s) ? { dataUrl: s } : (/^https?:\/\//i.test(s) ? { url: s } : null); }
-        const inner = el.querySelector && el.querySelector('img');
-        return inner ? read(inner) : null;
+        if (el.tagName === 'IMG') {
+          if (!el.complete || !el.naturalWidth || !el.naturalHeight) return null;
+          const s = el.currentSrc || el.src || '';
+          if (/^data:image\//i.test(s)) return { dataUrl: s };
+          if (/^blob:/i.test(s)) {
+            try { const d = drawCover(el, el.naturalWidth, el.naturalHeight, 128); if (d) return { dataUrl: d }; } catch {}
+            return null;
+          }
+          return /^https?:\/\//i.test(s) ? { url: s } : null;
+        }
+        if (el.tagName === 'CANVAS') {
+          if (!el.width || !el.height) return null;
+          try { const d = drawCover(el, el.width, el.height, 128); if (d) return { dataUrl: d }; } catch {}
+          return null;
+        }
+        if (el.tagName === 'VIDEO') {
+          if (el.readyState >= 2 && el.videoWidth > 0 && el.videoHeight > 0) {
+            try { const d = drawCover(el, el.videoWidth, el.videoHeight, 128); if (d) return { dataUrl: d }; } catch {}
+          }
+          return el.poster && /^https?:\/\//i.test(el.poster) ? { url: el.poster } : null;
+        }
+        const bg = getComputedStyle(el).backgroundImage || '';
+        const m = bg.match(/url\(["']?(.*?)["']?\)/);
+        if (m && m[1]) {
+          if (/^data:image\//i.test(m[1])) return { dataUrl: m[1] };
+          if (/^https?:\/\//i.test(m[1])) return { url: m[1] };
+        }
+        const inners = qsa('video, img, canvas', el);
+        inners.sort((a, b) => {
+          const sc = x => x.tagName === 'VIDEO' ? (x.readyState >= 2 && x.videoWidth > 0 ? 10 + x.readyState : 0)
+            : (x.tagName === 'IMG' ? (x.complete && x.naturalWidth > 0 ? 9 : 0) : (x.width > 0 ? 5 : 0));
+          return sc(b) - sc(a);
+        });
+        for (const inner of inners) { const res = read(inner); if (res) return res; }
+        return null;
       };
       if (sel.avatar) return read(qsa(sel.avatar).filter(visible)[0] || qsa(sel.avatar)[0]);
+      // 1) 优先匹配 muse.ai 官方角色虚拟形象容器
+      for (const box of qsa('[role="img"][aria-label*="Muse虚拟形象"], [role="img"][aria-label*="虚拟形象"], [role="img"][aria-label*="Muse avatar" i], [role="img"][aria-label*="avatar" i]')) {
+        if (!visible(box)) continue;
+        const res = read(box);
+        if (res) return res;
+      }
+      // 2) 通用启发式评分（不使用域名 muse.ai 加分，排除文件卡片/导航/弹窗/关联应用列表图标）
       const cands = [];
-      for (const el of qsa('img')) {
+      for (const el of qsa('video, img, canvas')) {
         if (!visible(el)) continue;
+        if (el.closest('[data-testid*="file-card"], [data-testid*="attachment"], [data-testid*="nav-"], [role="dialog"], [role="list"]')) continue;
         const r = el.getBoundingClientRect();
-        if (Math.min(r.width, r.height) < 24 || Math.max(r.width, r.height) > 280) continue;
+        if (r.bottom < 0 || r.top > window.innerHeight || r.right < 0) continue;
+        const minDim = Math.min(r.width, r.height), maxDim = Math.max(r.width, r.height);
+        if (minDim < 32 || maxDim > 320) continue;
         const ratio = r.width / r.height;
-        if (ratio < 0.7 || ratio > 1.45) continue;
-        const meta = [el.alt, el.className, el.src].join(' ').toLowerCase();
-        if (/(?:favicon|wordmark|sprite|banner|logo)/i.test(meta)) continue;
+        if (ratio < 0.75 || ratio > 1.35) continue;
+        const rawSrc = el.currentSrc || el.src || '';
+        let srcPath = '';
+        if (rawSrc && /^https?:/i.test(rawSrc)) {
+          try { srcPath = new URL(rawSrc).pathname.toLowerCase(); } catch { srcPath = ''; }
+        }
+        const ancAria = (el.closest('[aria-label]')?.getAttribute('aria-label') || '').toLowerCase();
+        const meta = [el.alt || '', el.title || '', el.className || '', el.id || '', el.getAttribute('data-testid') || '', el.getAttribute('aria-label') || '', ancAria, srcPath].join(' ').toLowerCase();
+        if (/(?:favicon|wordmark|sprite|banner|emoji|sticker|meta-logo|facebook-logo|markdown\.|gmail|calendar|日历|关联)/i.test(meta)) continue;
+        const brRaw = getComputedStyle(el).borderRadius || '';
+        const br = parseFloat(brRaw) || 0;
+        const isRound = br >= minDim * 0.35 || (/%/.test(brRaw) && br >= 35);
         let score = 0;
-        if (/(?:muse|avatar|agent|assistant|persona|profile|bot|头像)/i.test(meta)) score += 6;
-        if ((parseFloat(getComputedStyle(el).borderRadius) || 0) >= 8) score += 2;
-        if (r.top < 160 || r.left < 200) score += 2;
-        if (score >= 4) { const res = read(el); if (res) cands.push({ score, res }); }
+        if (/(?:虚拟形象|avatar|persona|agent|profile|bot|头像)/i.test(meta)) score += 10;
+        if (isRound) score += 5;
+        if (el.tagName === 'VIDEO' && el.readyState >= 2 && el.videoWidth > 0) score += 6;
+        if (el.tagName === 'IMG' && /^blob:/i.test(rawSrc) && el.complete && el.naturalWidth >= 120) score += 6;
+        if (r.top < 160 && r.width >= 36 && r.width <= 200) score += 4;
+        if (el.tagName === 'IMG' && /^data:image\/svg/i.test(rawSrc)) score -= 6;
+        if (el.closest('[role="button"]') && isRound && r.top < 120 && r.width >= 32 && r.width <= 96) score += 4;
+        if (score >= 7) { const res = read(el); if (res) cands.push({ score, res }); }
       }
       cands.sort((a, b) => b.score - a.score);
       return cands[0] ? cands[0].res : null;

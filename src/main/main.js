@@ -118,7 +118,7 @@ function registerIpc() {
   h('muse:logout', id => muses.logout(id));
   h('muse:pick', (id, mode) => muses.startPicker(id, mode));
   h('muse:test', id => muses.testSelectors(id));
-  h('muse:sync', (id, opts) => { muses.ensureWindow(id); return muses.syncProfile(id, opts); });
+  h('muse:sync', (id, opts) => { muses.ensureWindow(id); return muses.syncProfile(id, { allowUiProbe: true, ...(opts || {}) }); });
   h('muse:ask', async (id, text) => (await muses.ask(id, text)).text);
   h('muse:warmup', ids => { for (const id of ids) { try { muses.ensureWindow(id); } catch {} } return true; });
   h('muse:avatar', async () => {

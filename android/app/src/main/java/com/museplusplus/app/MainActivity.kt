@@ -168,7 +168,7 @@ class MainActivity : AppCompatActivity() {
         val syncBtn = makeBarBtn("同步") {
             museManager.foregroundId()?.let { id ->
                 scope.launch {
-                    val r = museManager.syncProfile(id, forceAvatar = false)
+                    val r = museManager.syncProfile(id, forceAvatar = false, allowUiProbe = true)
                     val msg = if (r.optBoolean("ok")) {
                         val av = if (r.optBoolean("hasAvatar")) "头像就绪" else "未识别头像"
                         val u = r.optString("usageText").ifEmpty { "未识别额度" }
@@ -344,7 +344,7 @@ class MainActivity : AppCompatActivity() {
                             val mid = args.optString(0)
                             val force = args.optJSONObject(1)?.optBoolean("forceAvatar", false) ?: false
                             museManager.ensureWebView(mid)
-                            resolveBridge(id, museManager.syncProfile(mid, force), null)
+                            resolveBridge(id, museManager.syncProfile(mid, force, allowUiProbe = true), null)
                         }
                         "muse:ask" -> {
                             val (text, _) = museManager.ask(args.optString(0), args.optString(1)) {}

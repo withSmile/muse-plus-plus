@@ -1,4 +1,4 @@
-// Muse 头像与额度解析模块：兼容中英文文本及 GraphQL/REST JSON 响应
+// Muse 头像与额度解析模块：兼容中英文文本（含两层周限额+额外额度）及 NDJSON/GraphQL/REST JSON 响应
 
 const MONTH_MAP = {
   jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3,
@@ -6,6 +6,15 @@ const MONTH_MAP = {
   aug: 8, august: 8, sep: 9, sept: 9, september: 9,
   oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12
 };
+
+function normSpace(s) {
+  return String(s || '').replace(/[\u00a0\u200b\u200c\u200d]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function fmtPctNum(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return '';
+  return Math.abs(n - Math.round(n)) < 0.05 ? String(Math.round(n)) : n.toFixed(1).replace(/\.0$/, '');
+}
 
 /** 格式化词元数量，如 970000000 -> "9.7 亿个词元" */
 function formatTokenCount(n) {
@@ -35,7 +44,10 @@ function formatResetDate(val) {
     }
     return '';
   }
-  const s = String(val).trim();
+  const s = normSpace(val);
+  // 纯数字字符串按 Unix 时间戳解析
+  if (/^\d{9,13}$/.test(s)) return formatResetDate(Number(s));
+
   const zh = s.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*日/);
   if (zh) return `${Number(zh[1])}月${Number(zh[2])}日`;
 
@@ -45,7 +57,7 @@ function formatResetDate(val) {
     if (m) return `${m}月${Number(en[2])}日`;
   }
 
-  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s]|$)/);
+  const iso = s.match(/\b(\d{4})-(\d{2})-(\d{2})(?:[T\s]|$)/);
   if (iso) return `${Number(iso[2])}月${Number(iso[3])}日`;
 
   const parsed = Date.parse(s);
@@ -62,92 +74,148 @@ function parseScaledNumber(numStr, unitStr) {
   const n = parseFloat(String(numStr).replace(/,/g, ''));
   if (!Number.isFinite(n)) return null;
   const u = String(unitStr || '').trim().toLowerCase();
-  if (u === '亿' || u === 'b' || u === 'billion') return n * 1e8;
+  if (u === '亿') return n * 1e8;
   if (u === '万') return n * 1e4;
+  if (u === 'b' || u === 'billion') return n * 1e9;
   if (u === 'm' || u === 'million') return n * 1e6;
   if (u === 'k' || u === 'thousand') return n * 1e3;
   return n;
 }
 
-/** 解析页面文本中的额度/词元/百分比信息 */
-function parseUsageText(rawText) {
-  const raw = String(rawText || '').replace(/\s+/g, ' ').trim();
-  if (!raw) return null;
+function extractPercentFromText(s) {
+  const zhExtra = s.match(/额外(?:的?(?:使用)?额度)?\s*(\d{1,3}(?:\.\d+)?)\s*%/);
+  const zhUsed = s.match(/(?:已使用|已用|使用|消耗)\s*(\d{1,3}(?:\.\d+)?)\s*%/);
+  const zhRemainPct = s.match(/(?:剩余|余)\s*(\d{1,3}(?:\.\d+)?)\s*%/);
+  const enExtra = s.match(/(?:extra|additional|bonus)\s*(?:usage\s*)?(\d{1,3}(?:\.\d+)?)\s*%|(\d{1,3}(?:\.\d+)?)\s*%\s*(?:extra|additional|bonus)/i);
+  const enUsed = s.match(/(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used|consumed|spent)/i);
+  const enLeft = s.match(/(\d{1,3}(?:\.\d+)?)\s*%\s*(?:left|remaining)/i);
+  const anyPct = s.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
 
-  const isExtra = /(?:额外|extra|additional|bonus|overage)/i.test(raw);
-  const resetText = formatResetDate(raw);
+  if (zhExtra) return { percent: Math.min(100, Number(zhExtra[1])), extra: true };
+  if (enExtra) return { percent: Math.min(100, Number(enExtra[1] || enExtra[2])), extra: true };
+  if (zhUsed) return { percent: Math.min(100, Number(zhUsed[1])), extra: false };
+  if (enUsed) return { percent: Math.min(100, Number(enUsed[1])), extra: false };
+  if (zhRemainPct) return { percent: Math.max(0, Math.min(100, Math.round((100 - Number(zhRemainPct[1])) * 10) / 10)), extra: false };
+  if (enLeft) return { percent: Math.max(0, Math.min(100, Math.round((100 - Number(enLeft[1])) * 10) / 10)), extra: false };
+  if (anyPct) return { percent: Math.min(100, Number(anyPct[1])), extra: false };
+  return { percent: null, extra: false };
+}
 
-  // 百分比：优先匹配“额外/已用 X%”或“X% used / left”
-  let percent = null;
-  let extra = isExtra;
-  const zhExtra = raw.match(/额外\s*(\d{1,3}(?:\.\d+)?)\s*%/);
-  const zhUsed = raw.match(/(?:已用|使用|消耗)\s*(\d{1,3}(?:\.\d+)?)\s*%/);
-  const zhRemainPct = raw.match(/(?:剩余|余)\s*(\d{1,3}(?:\.\d+)?)\s*%/);
-  const enUsed = raw.match(/(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used|consumed|spent)/i);
-  const enExtra = raw.match(/(?:extra|additional|bonus)\s*(\d{1,3}(?:\.\d+)?)\s*%|(\d{1,3}(?:\.\d+)?)\s*%\s*(?:extra|additional|bonus)/i);
-  const enLeft = raw.match(/(\d{1,3}(?:\.\d+)?)\s*%\s*(?:left|remaining)/i);
-  const anyPct = raw.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
-
-  if (zhExtra) {
-    percent = Math.min(100, Number(zhExtra[1]));
-    extra = true;
-  } else if (enExtra) {
-    percent = Math.min(100, Number(enExtra[1] || enExtra[2]));
-    extra = true;
-  } else if (zhUsed) {
-    percent = Math.min(100, Number(zhUsed[1]));
-  } else if (enUsed) {
-    percent = Math.min(100, Number(enUsed[1]));
-  } else if (zhRemainPct) {
-    percent = Math.max(0, Math.min(100, Math.round((100 - Number(zhRemainPct[1])) * 10) / 10));
-  } else if (enLeft) {
-    percent = Math.max(0, Math.min(100, Math.round((100 - Number(enLeft[1])) * 10) / 10));
-  } else if (anyPct) {
-    percent = Math.min(100, Number(anyPct[1]));
-  }
-
-  // 剩余词元数
-  let remainingText = '';
-  const zhRemTokens = raw.match(/(?:剩余|余)\s*([\d.,]+)\s*(亿|万)?\s*(?:个)?(?:词元|tokens?)/i);
-  const enRemTokens = raw.match(/([\d.,]+)\s*(billion|million|thousand|[bmk])?\s*(?:muse\s+)?tokens?\s*(?:left|remaining)/i);
+function extractRemainingTokensText(s) {
+  const zhRemTokens = s.match(/(?:剩余|余)\s*([\d.,]+)\s*(亿|万)?\s*(?:个)?(?:muse\s+)?(?:词元|tokens?)/i);
   if (zhRemTokens) {
     const val = parseScaledNumber(zhRemTokens[1], zhRemTokens[2]);
-    if (val !== null) remainingText = `余 ${formatTokenCount(val)}`;
-  } else if (enRemTokens) {
+    if (val !== null) return `余 ${formatTokenCount(val)}`;
+  }
+  const enRemTokens = s.match(/([\d.,]+)\s*(billion|million|thousand|[bmk])?\s*(?:muse\s+)?tokens?\s*(?:left|remaining)/i);
+  if (enRemTokens) {
     const val = parseScaledNumber(enRemTokens[1], enRemTokens[2]);
-    if (val !== null) {
-      // 英文 B 表示 10^9，这里修正 b/billion 换算
-      const unit = (enRemTokens[2] || '').toLowerCase();
-      const realVal = (unit === 'b' || unit === 'billion') ? val * 10 : val;
-      remainingText = `余 ${formatTokenCount(realVal)}`;
+    if (val !== null) return `余 ${formatTokenCount(val)}`;
+  }
+  return '';
+}
+
+function extractResetFromText(s) {
+  const zhLine = s.match(/(?:周限额重置时间|重置时间|重置日期|刷新时间)\s*[:：]?\s*(\d{1,2}\s*月\s*\d{1,2}\s*日|\d{4}-\d{2}-\d{2})/);
+  if (zhLine) return formatResetDate(zhLine[1]);
+  const enLine = s.match(/(?:weekly\s+limit\s+resets?|resets?\s+(?:on\s+)?)\s*([a-z]+\s+\d{1,2}|\d{4}-\d{2}-\d{2})/i);
+  if (enLine) return formatResetDate(enLine[1]);
+  return formatResetDate(s);
+}
+
+/** 解析页面文本中的额度/词元/百分比信息（兼容 muse.ai 两层“免费版+额外的使用额度”弹窗） */
+function parseUsageText(rawText) {
+  const raw = normSpace(rawText);
+  if (!raw) return null;
+
+  // 两层分段识别：周限额区 + 额外的使用额度区
+  const extraSplitRe = /(?:额外的使用额度|额外使用额度|额外额度|extra\s+usage|additional\s+usage)/i;
+  const splitMatch = raw.match(extraSplitRe);
+  if (splitMatch && splitMatch.index !== undefined) {
+    const weeklyPart = raw.slice(0, splitMatch.index).trim();
+    const extraPart = raw.slice(splitMatch.index).trim();
+
+    const wPctObj = weeklyPart ? extractPercentFromText(weeklyPart) : { percent: null };
+    const ePctObj = extractPercentFromText(extraPart);
+    const weeklyReset = extractResetFromText(weeklyPart) || extractResetFromText(raw);
+    const extraRemainText = extractRemainingTokensText(extraPart) || extractRemainingTokensText(weeklyPart);
+    const wPct = wPctObj.percent;
+    const ePct = ePctObj.percent;
+
+    // 情况 1：周限额已满（>=100%），展示额外额度
+    if (wPct !== null && wPct >= 100 && (ePct !== null || extraRemainText)) {
+      const showPct = ePct !== null ? ePct : 0;
+      const parts = [`额外 ${fmtPctNum(showPct)}%`];
+      if (extraRemainText) parts.push(extraRemainText);
+      return {
+        text: parts.join(' · '),
+        percent: showPct,
+        extra: true,
+        resetText: weeklyReset,
+        weeklyPercent: wPct,
+        extraPercent: ePct,
+        raw: raw.slice(0, 240),
+        updatedAt: Date.now()
+      };
+    }
+
+    // 情况 2：周限额未满，优先展示周限额进度 + 额外剩余 + 重置日期
+    if (wPct !== null) {
+      const parts = [`已用 ${fmtPctNum(wPct)}%`];
+      if (extraRemainText) parts.push(extraRemainText);
+      if (weeklyReset) parts.push(weeklyReset);
+      return {
+        text: parts.join(' · '),
+        percent: wPct,
+        extra: false,
+        resetText: weeklyReset,
+        weeklyPercent: wPct,
+        extraPercent: ePct,
+        raw: raw.slice(0, 240),
+        updatedAt: Date.now()
+      };
+    }
+
+    // 情况 3：仅抓到了额外额度区块
+    if (ePct !== null || extraRemainText) {
+      const parts = [];
+      if (ePct !== null) parts.push(`额外 ${fmtPctNum(ePct)}%`);
+      if (extraRemainText) parts.push(extraRemainText);
+      if (weeklyReset) parts.push(weeklyReset);
+      return {
+        text: parts.join(' · '),
+        percent: ePct,
+        extra: true,
+        resetText: weeklyReset,
+        raw: raw.slice(0, 240),
+        updatedAt: Date.now()
+      };
     }
   }
+
+  // 单行/通用格式识别（向后兼容旧文案）
+  const isExtra = /(?:额外|extra|additional|bonus|overage)/i.test(raw);
+  const resetText = extractResetFromText(raw);
+  const pctObj = extractPercentFromText(raw);
+  let percent = pctObj.percent;
+  const extra = pctObj.extra || isExtra;
+  let remainingText = extractRemainingTokensText(raw);
 
   // “used / total tokens” 形式，用于推算百分比
   const ratioMatch = raw.match(/([\d.,]+)\s*(b|m|k|亿|万)?\s*\/\s*([\d.,]+)\s*(b|m|k|亿|万)?\s*(?:muse\s+)?(?:tokens?|词元)/i);
   if (ratioMatch) {
-    const normUnit = u => {
-      const s = String(u || '').toLowerCase();
-      if (s === 'b') return 1e9;
-      if (s === 'm') return 1e6;
-      if (s === 'k') return 1e3;
-      if (s === '亿') return 1e8;
-      if (s === '万') return 1e4;
-      return 1;
-    };
-    const used = parseFloat(ratioMatch[1].replace(/,/g, '')) * normUnit(ratioMatch[2]);
-    const total = parseFloat(ratioMatch[3].replace(/,/g, '')) * normUnit(ratioMatch[4]);
-    if (total > 0 && Number.isFinite(used)) {
+    const used = parseScaledNumber(ratioMatch[1], ratioMatch[2]);
+    const total = parseScaledNumber(ratioMatch[3], ratioMatch[4]);
+    if (total !== null && total > 0 && used !== null) {
       if (percent === null) percent = Math.min(100, Math.round((used / total) * 100));
       if (!remainingText && total >= used) remainingText = `余 ${formatTokenCount(total - used)}`;
     }
   }
 
-  // 若既没有百分比也没有词元也没有重置日期，仍保留简短原文但不伪造百分比
   let text = raw.slice(0, 80);
   if (percent !== null || remainingText) {
     const parts = [];
-    if (percent !== null) parts.push(`${extra ? '额外' : '已用'} ${percent}%`);
+    if (percent !== null) parts.push(`${extra ? '额外' : '已用'} ${fmtPctNum(percent)}%`);
     if (remainingText) parts.push(remainingText);
     else if (extra && /\+/.test(raw)) parts.push('+…');
     if (resetText) parts.push(resetText);
@@ -159,7 +227,7 @@ function parseUsageText(rawText) {
     percent,
     extra,
     resetText,
-    raw: raw.slice(0, 160),
+    raw: raw.slice(0, 240),
     updatedAt: Date.now()
   };
 }
@@ -178,16 +246,87 @@ function numVal(v) {
   return null;
 }
 
-/** 从 GraphQL / REST JSON 响应中提取额度信息与头像 URL（有界遍历） */
+const QUOTA_CTX_RE = /(?:token|quota|usage|allowance|credit|billing|plan|tier|subscription|meter|limit|overage|extra_usage|weekly|entitlement|consumption|utilization)/i;
+const QUOTA_METRIC_RE = /(?:used|consumed|spent|remaining|left|available|balance|limit|total|allowance|additional|extra|bonus|percent|pct|ratio|reset|renew|expire|period_end|cycle_end|utilization)/i;
+const RESET_KEY_RE = /(?:reset|renew|expire|period_end|cycle_end|reset_at|reset_time|reset_date)/i;
+
+function scoreUsageInfo(info) {
+  if (!info || !info.text) return 0;
+  let score = 0;
+  if (typeof info.percent === 'number') score += 4;
+  if (/余\s/.test(info.text)) score += 3;
+  if (info.resetText) score += 2;
+  if (info.extra) score += 1;
+  return score;
+}
+
+function mergeTwoTierUsage(candidates) {
+  if (!candidates.length) return null;
+  let weekly = null;
+  let extraCand = null;
+  let bestSingle = null;
+
+  for (const c of candidates) {
+    if (!bestSingle || scoreUsageInfo(c.info) > scoreUsageInfo(bestSingle.info)) bestSingle = c;
+    if (c.kind === 'extra') {
+      if (!extraCand || scoreUsageInfo(c.info) > scoreUsageInfo(extraCand.info)) extraCand = c;
+    } else if (c.kind === 'weekly') {
+      if (!weekly || scoreUsageInfo(c.info) > scoreUsageInfo(weekly.info)) weekly = c;
+    }
+  }
+
+  // 同时存在周限额与额外额度节点时合并展示
+  if (weekly && extraCand) {
+    const wPct = weekly.percent;
+    const ePct = extraCand.percent;
+    const eRem = extraCand.remaining !== null ? `余 ${formatTokenCount(extraCand.remaining)}` : '';
+    const reset = weekly.resetText || extraCand.resetText || '';
+    if (wPct !== null && wPct >= 100) {
+      const showPct = ePct !== null ? ePct : 0;
+      const parts = [`额外 ${fmtPctNum(showPct)}%`];
+      if (eRem) parts.push(eRem);
+      return {
+        text: parts.join(' · '),
+        percent: showPct,
+        extra: true,
+        resetText: reset,
+        weeklyPercent: wPct,
+        extraPercent: ePct,
+        raw: `weekly=${weekly.raw} | extra=${extraCand.raw}`.slice(0, 240),
+        updatedAt: Date.now()
+      };
+    }
+    if (wPct !== null) {
+      const parts = [`已用 ${fmtPctNum(wPct)}%`];
+      if (eRem) parts.push(eRem);
+      else if (weekly.remaining !== null) parts.push(`余 ${formatTokenCount(weekly.remaining)}`);
+      if (reset) parts.push(reset);
+      return {
+        text: parts.join(' · '),
+        percent: wPct,
+        extra: false,
+        resetText: reset,
+        weeklyPercent: wPct,
+        extraPercent: ePct,
+        raw: `weekly=${weekly.raw} | extra=${extraCand.raw}`.slice(0, 240),
+        updatedAt: Date.now()
+      };
+    }
+  }
+
+  return bestSingle ? bestSingle.info : null;
+}
+
+/** 从 GraphQL / REST / tRPC JSON 响应中提取额度信息与头像 URL（有界遍历，支持两层额度合并） */
 function extractFromNetworkJson(json) {
-  let usageInfo = null;
   let avatarUrl = '';
-  if (!json || typeof json !== 'object') return { usageInfo, avatarUrl };
+  const usageCandidates = [];
+  if (!json || typeof json !== 'object') return { usageInfo: null, avatarUrl };
 
   const queue = [{ node: json, depth: 0, parentKey: '' }];
   let visited = 0;
-  const MAX_NODES = 4000;
-  const MAX_DEPTH = 12;
+  const MAX_NODES = 6000;
+  const MAX_DEPTH = 14;
 
   while (queue.length && visited < MAX_NODES) {
     const { node, depth, parentKey } = queue.shift();
@@ -201,14 +340,13 @@ function extractFromNetworkJson(json) {
       if (!avatarUrl) {
         for (const k of keys) {
           const val = node[k];
+          const lk = `${parentKey}.${k}`.toLowerCase();
           if (typeof val === 'string' && isLikelyAvatarUrl(val)) {
-            const lk = `${parentKey}.${k}`.toLowerCase();
             if (/(?:avatar|persona.*img|agent.*(?:avatar|img|pic|icon|image)|profile_pic)/i.test(lk)) {
               avatarUrl = val.trim();
               break;
             }
           } else if (val && typeof val === 'object' && !Array.isArray(val) && typeof val.uri === 'string' && isLikelyAvatarUrl(val.uri)) {
-            const lk = `${parentKey}.${k}`.toLowerCase();
             if (/(?:avatar|persona.*img|agent.*(?:avatar|img|pic|icon|image)|profile_pic)/i.test(lk)) {
               avatarUrl = val.uri.trim();
               break;
@@ -217,66 +355,83 @@ function extractFromNetworkJson(json) {
         }
       }
 
-      // 2) 尝试提取额度 / 词元信息
-      if (!usageInfo) {
-        const joined = keys.join(' ').toLowerCase();
-        const hasQuotaCtx = /(?:token|quota|usage|allowance)/.test(joined) || /(?:token|quota|usage|allowance)/i.test(parentKey);
-        const hasMetric = /(?:used|consumed|remaining|left|limit|total|additional|extra|percent|pct|reset)/.test(joined);
+      // 2) 尝试提取额度 / 词元信息（先解析重置时间字段，避免数字型 Unix 时间戳被 numVal 吞掉）
+      const joined = keys.join(' ').toLowerCase();
+      const hasQuotaCtx = QUOTA_CTX_RE.test(joined) || QUOTA_CTX_RE.test(parentKey);
+      const hasMetric = QUOTA_METRIC_RE.test(joined);
 
-        if (hasQuotaCtx && hasMetric) {
-          let used = null, remaining = null, total = null, extraTokens = null, percent = null, resetText = '', extra = false;
-          for (const k of keys) {
-            const lk = k.toLowerCase();
-            const v = node[k];
-            const n = numVal(v);
-            if (n !== null) {
-              if (/(?:additional|extra|bonus).*?(?:token|quota|remaining|balance|amount)?/.test(lk) && !/percent|pct/.test(lk)) {
-                extraTokens = n;
-                extra = extra || n > 0;
-              } else if (/used|consumed|spent/.test(lk) && !/percent|pct/.test(lk)) {
-                used = n;
-              } else if (/remaining|left|available|balance/.test(lk) && !/percent|pct/.test(lk)) {
-                remaining = n;
-              } else if (/limit|total|allowance|cap|max/.test(lk) && !/percent|pct/.test(lk)) {
-                total = n;
-              } else if (/percent|pct|ratio/.test(lk)) {
-                if (/additional|extra|bonus/.test(lk)) extra = true;
-                percent = n > 0 && n <= 1 && /ratio/.test(lk) ? Math.round(n * 100) : Math.round(n * 10) / 10;
-              }
-            } else if (/reset|renew|expire|period_end|cycle_end/.test(lk)) {
-              const d = formatResetDate(v);
-              if (d) resetText = d;
+      if (hasQuotaCtx && hasMetric) {
+        let used = null;
+        let remaining = null;
+        let total = null;
+        let extraTokens = null;
+        let percent = null;
+        let resetText = '';
+        let extra = /(?:extra|additional|bonus|overage)/i.test(parentKey);
+        const isWeekly = /(?:weekly|week|plan|subscription|tier|base)/i.test(parentKey + ' ' + joined);
+
+        for (const k of keys) {
+          const lk = k.toLowerCase();
+          const v = node[k];
+          // 优先检查重置/到期时间字段（兼容数字 Unix 秒/毫秒时间戳与 ISO 字符串）
+          if (RESET_KEY_RE.test(lk)) {
+            const d = formatResetDate(v);
+            if (d) resetText = d;
+            continue;
+          }
+          const n = numVal(v);
+          if (n !== null) {
+            if (/(?:additional|extra|bonus|overage).*?(?:token|quota|remaining|balance|amount)?/.test(lk) && !/percent|pct|ratio/.test(lk)) {
+              extraTokens = n;
+              if (n > 0) extra = true;
+            } else if (/(?:used|consumed|spent)/.test(lk) && !/percent|pct|ratio/.test(lk)) {
+              used = n;
+            } else if (/(?:remaining|left|available|balance)/.test(lk) && !/percent|pct|ratio/.test(lk)) {
+              remaining = n;
+            } else if (/(?:limit|total|allowance|cap|max)/.test(lk) && !/percent|pct|ratio/.test(lk)) {
+              total = n;
+            } else if (/(?:percent|pct|ratio|utilization)/.test(lk)) {
+              if (/(?:additional|extra|bonus|overage)/.test(lk)) extra = true;
+              percent = (n > 0 && n <= 1 && /ratio|utilization/.test(lk))
+                ? Math.round(n * 100)
+                : Math.round(n * 10) / 10;
             }
           }
+        }
 
-          if (percent === null && total && total > 0 && used !== null) {
-            percent = Math.min(100, Math.round((used / total) * 100));
-          } else if (percent === null && total && total > 0 && remaining !== null) {
-            percent = Math.max(0, Math.min(100, Math.round(((total - remaining) / total) * 100)));
-          }
+        if (percent === null && total && total > 0 && used !== null) {
+          percent = Math.min(100, Math.round((used / total) * 100));
+        } else if (percent === null && total && total > 0 && remaining !== null) {
+          percent = Math.max(0, Math.min(100, Math.round(((total - remaining) / total) * 100)));
+        }
 
-          const hasEnough = (percent !== null) || (remaining !== null) || (extraTokens !== null) || (used !== null && total !== null);
-          if (hasEnough) {
-            const parts = [];
-            if (percent !== null) parts.push(`${extra ? '额外' : '已用'} ${percent}%`);
-            const showRem = remaining !== null ? remaining : (total !== null && used !== null && total >= used ? total - used : extraTokens);
-            if (showRem !== null) parts.push(`余 ${formatTokenCount(showRem)}`);
-            if (resetText) parts.push(resetText);
-            if (parts.length) {
-              usageInfo = {
-                text: parts.join(' · '),
-                percent,
-                extra,
-                resetText,
-                raw: JSON.stringify(node).slice(0, 160),
-                updatedAt: Date.now()
-              };
-            }
+        const hasEnough = (percent !== null) || (remaining !== null) || (extraTokens !== null) || (used !== null && total !== null);
+        if (hasEnough) {
+          const showRem = remaining !== null
+            ? remaining
+            : (total !== null && used !== null && total >= used ? total - used : extraTokens);
+          const parts = [];
+          if (percent !== null) parts.push(`${extra ? '额外' : '已用'} ${fmtPctNum(percent)}%`);
+          if (showRem !== null) parts.push(`余 ${formatTokenCount(showRem)}`);
+          if (resetText) parts.push(resetText);
+          if (parts.length) {
+            const rawSnippet = JSON.stringify(node).slice(0, 160);
+            const info = {
+              text: parts.join(' · '),
+              percent,
+              extra,
+              resetText,
+              raw: rawSnippet,
+              updatedAt: Date.now()
+            };
+            const kind = /(?:extra|additional|bonus|overage)/i.test(parentKey)
+              ? 'extra'
+              : (isWeekly ? 'weekly' : (extra && extraTokens === null ? 'extra' : 'single'));
+            usageCandidates.push({ kind, percent, remaining: showRem, resetText, raw: rawSnippet, info });
           }
         }
       }
 
-      if (usageInfo && avatarUrl) break;
       if (depth < MAX_DEPTH) {
         for (const k of keys) {
           const val = node[k];
@@ -294,12 +449,44 @@ function extractFromNetworkJson(json) {
     }
   }
 
-  return { usageInfo, avatarUrl };
+  return { usageInfo: mergeTwoTierUsage(usageCandidates), avatarUrl };
+}
+
+/** 解析网络原始文本：兼容 for (;;); 前缀、单段 JSON、以及多行 NDJSON */
+function extractFromNetworkText(rawText) {
+  let s = String(rawText || '').trim();
+  if (!s) return { usageInfo: null, avatarUrl: '' };
+  if (s.startsWith('for (;;);')) s = s.slice(9).trim();
+
+  const parseOne = chunk => {
+    try { return extractFromNetworkJson(JSON.parse(chunk)); } catch { return null; }
+  };
+
+  if (s.startsWith('{') || s.startsWith('[')) {
+    const direct = parseOne(s);
+    if (direct) return direct;
+  }
+
+  // 多行 NDJSON 逐行解析并合并最佳结果
+  let bestUsage = null;
+  let bestAvatar = '';
+  for (const line of s.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t.startsWith('{') && !t.startsWith('[')) continue;
+    const found = parseOne(t);
+    if (!found) continue;
+    if (!bestAvatar && found.avatarUrl) bestAvatar = found.avatarUrl;
+    if (found.usageInfo && (!bestUsage || scoreUsageInfo(found.usageInfo) > scoreUsageInfo(bestUsage))) {
+      bestUsage = found.usageInfo;
+    }
+  }
+  return { usageInfo: bestUsage, avatarUrl: bestAvatar };
 }
 
 module.exports = {
   formatTokenCount,
   formatResetDate,
   parseUsageText,
-  extractFromNetworkJson
+  extractFromNetworkJson,
+  extractFromNetworkText
 };

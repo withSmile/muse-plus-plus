@@ -159,6 +159,17 @@ function startLocalApi({ store, muses, orchestrator, port }) {
         return sendJson(res, 200, { member: muse.name, text: (r && r.text) || '', source: (r && r.source) || 'none' });
       }
 
+      // POST /api/muses/:ref/sync
+      const syncMatch = req.method === 'POST' && p.match(/^\/api\/muses\/([^/]+)\/sync$/);
+      if (syncMatch) {
+        const muse = resolveMuse(store, decodeURIComponent(syncMatch[1]));
+        if (!muse) return sendJson(res, 404, { error: 'Muse 成员不存在' });
+        const body = await readBody(req);
+        muses.ensureWindow(muse.id);
+        const r = await muses.syncProfile(muse.id, { allowUiProbe: true, forceAvatar: !!body.forceAvatar });
+        return sendJson(res, 200, { member: muse.name, ...r });
+      }
+
       sendJson(res, 404, { error: '接口不存在' });
     } catch (e) {
       sendJson(res, 500, { error: e.message || String(e) });

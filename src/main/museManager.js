@@ -3,17 +3,17 @@
 const fs = require('fs');
 const path = require('path');
 const { BrowserWindow } = require('electron');
-const { parseUsageText, extractFromNetworkJson } = require('./museProfile');
+const { parseUsageText, extractFromNetworkText, formatTokenCount } = require('./museProfile');
 const { getIconPath } = require('./paths');
 
 const ICON_PATH = getIconPath();
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-// 注入到 Muse 网页中的辅助函数（v5：支持不依赖语义类名的通用锚点后置读取与基线差分）
+// 注入到 Muse 网页中的辅助函数（v8：支持通用锚点后置读取、两层使用情况卡片、SSR/fetch/XHR 被动捕获、设置弹窗静默探测与精准角色头像/blob/video提取）
 const PAGE_HELPERS = String.raw`
 (() => {
-  if (window.__musepp && window.__musepp.v === 6) return;
+  if (window.__musepp && window.__musepp.v === 8) return;
   const visible = el => {
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
@@ -342,29 +342,70 @@ const PAGE_HELPERS = String.raw`
     return null;
   }
 
+  function isNonBlankCanvas(ctx, size) {
+    try {
+      const data = ctx.getImageData(0, 0, size, size).data;
+      let nonEmpty = 0;
+      let brightSum = 0;
+      for (let i = 0; i < data.length; i += 16) {
+        const a = data[i + 3];
+        if (a > 16) {
+          nonEmpty++;
+          brightSum += data[i] + data[i + 1] + data[i + 2];
+        }
+      }
+      return nonEmpty > 8 && brightSum > 0;
+    } catch {
+      return true;
+    }
+  }
+
+  function drawSquareCover(media, w, h, outSize = 128) {
+    const c = document.createElement('canvas');
+    c.width = outSize; c.height = outSize;
+    const ctx = c.getContext('2d');
+    const side = Math.min(w, h);
+    const sx = Math.max(0, (w - side) / 2);
+    const sy = Math.max(0, (h - side) / 2);
+    ctx.drawImage(media, sx, sy, side, side, 0, 0, outSize, outSize);
+    if (!isNonBlankCanvas(ctx, outSize)) return '';
+    const dataUrl = c.toDataURL('image/png');
+    return dataUrl && dataUrl.length > 300 ? dataUrl : '';
+  }
+
   function readElementAvatar(el) {
     if (!el) return null;
     if (el.tagName === 'IMG') {
+      if (!el.complete || !el.naturalWidth || !el.naturalHeight) return null;
       const src = el.currentSrc || el.src || '';
       if (/^data:image\//i.test(src)) return { dataUrl: src };
+      if (/^blob:/i.test(src)) {
+        try {
+          const dataUrl = drawSquareCover(el, el.naturalWidth, el.naturalHeight, 128);
+          if (dataUrl) return { dataUrl };
+        } catch {}
+        return null;
+      }
       if (/^https?:\/\//i.test(src)) return { url: src };
       return null;
     }
     if (el.tagName === 'CANVAS') {
+      if (!el.width || !el.height) return null;
       try {
-        const dataUrl = el.toDataURL('image/png');
-        if (dataUrl && dataUrl.length > 200) return { dataUrl };
+        const dataUrl = drawSquareCover(el, el.width, el.height, 128);
+        if (dataUrl) return { dataUrl };
       } catch {}
+      return null;
     }
     if (el.tagName === 'VIDEO') {
-      try {
-        const c = document.createElement('canvas');
-        c.width = 96; c.height = 96;
-        c.getContext('2d').drawImage(el, 0, 0, 96, 96);
-        const dataUrl = c.toDataURL('image/png');
-        if (dataUrl && dataUrl.length > 200) return { dataUrl };
-      } catch {}
+      if (el.readyState >= 2 && el.videoWidth > 0 && el.videoHeight > 0) {
+        try {
+          const dataUrl = drawSquareCover(el, el.videoWidth, el.videoHeight, 128);
+          if (dataUrl) return { dataUrl };
+        } catch {}
+      }
       if (el.poster && /^https?:\/\//i.test(el.poster)) return { url: el.poster };
+      return null;
     }
     const bg = getComputedStyle(el).backgroundImage || '';
     const m = bg.match(/url\(["']?(.*?)["']?\)/);
@@ -372,74 +413,273 @@ const PAGE_HELPERS = String.raw`
       if (/^data:image\//i.test(m[1])) return { dataUrl: m[1] };
       if (/^https?:\/\//i.test(m[1])) return { url: m[1] };
     }
-    const inner = el.querySelector('img, canvas, video');
-    return inner ? readElementAvatar(inner) : null;
+    // 容器内可能叠放多个 video/img（如一个 readyState=4、另一个 readyState=1），优先挑选就绪的那个
+    const inners = qsa('video, img, canvas', el);
+    inners.sort((a, b) => {
+      const score = x => x.tagName === 'VIDEO' ? (x.readyState >= 2 && x.videoWidth > 0 ? 10 + x.readyState : 0)
+        : (x.tagName === 'IMG' ? (x.complete && x.naturalWidth > 0 ? 9 : 0) : (x.width > 0 ? 5 : 0));
+      return score(b) - score(a);
+    });
+    for (const inner of inners) {
+      const res = readElementAvatar(inner);
+      if (res) return res;
+    }
+    return null;
   }
 
-  const USAGE_STRONG_RE = /(?:额外\s*\d|已用\s*\d|剩余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:词元|token)|余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:词元|token)|\d+\s*%\s*(?:used|left|remaining)|[\d.,]+\s*[bmk]?\s*(?:muse\s+)?tokens?\s*(?:left|remaining|used)|[\d.,]+\s*[bmk]?\s*\/\s*[\d.,]+\s*[bmk]?\s*tokens?)/i;
+  const USAGE_STRONG_RE = /(?:额外的使用额度|额外使用额度|周限额重置时间|使用情况|额外\s*\d|已使用\s*\d|已用\s*\d|剩余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:muse\s+)?(?:词元|token)|余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:muse\s+)?(?:词元|token)|weekly\s+limit|extra\s+usage|tokens?\s+remaining|\d+\s*%\s*(?:used|left|remaining)|[\d.,]+\s*[bmk]?\s*(?:muse\s+)?tokens?\s*(?:left|remaining|used)|[\d.,]+\s*[bmk]?\s*\/\s*[\d.,]+\s*[bmk]?\s*tokens?)/i;
+  const USAGE_NET_KW_RE = /(?:quota|allowance|entitlement|weekly_limit|extra_usage|overage|used_percent|percent_used|remaining_tokens|token_usage|usage_limit|reset_time|reset_at|周限额|额外的使用额度|词元)/i;
+  const USAGE_API_RE = /(?:graphql|trpc|\/api\/|quota|usage|token|billing|account|profile|settings|entitlement|subscription|plan)/i;
+  const USAGE_API_SKIP_RE = /(?:\/api\/falco|marketing\/.*pixel|\/og-metadata)/i;
+
+  function installNetUsageHook() {
+    if (window.__museppNetHooked) return;
+    window.__museppNetHooked = true;
+    const emitNet = raw => {
+      try {
+        if (!raw || raw.length > 2 * 1024 * 1024) return;
+        if (!USAGE_NET_KW_RE.test(raw)) return;
+        window.__museppNetUsage = raw;
+        const sig = raw.length + ':' + raw.slice(0, 80);
+        if (window.__museppLastNetSig === sig) return;
+        window.__museppLastNetSig = sig;
+        console.log('__MUSEPP_USAGE_NET__' + raw.slice(0, 260000));
+      } catch {}
+    };
+    const origFetch = window.fetch;
+    if (origFetch) {
+      window.fetch = async function(...args) {
+        const url = String((args[0] && args[0].url) || args[0] || '');
+        const res = await origFetch.apply(this, args);
+        try {
+          if (USAGE_API_RE.test(url) && !USAGE_API_SKIP_RE.test(url)) {
+            res.clone().text().then(emitNet).catch(() => {});
+          }
+        } catch {}
+        return res;
+      };
+    }
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+      this.__museppUrl = String(url || '');
+      return origOpen.call(this, method, url, ...rest);
+    };
+    XMLHttpRequest.prototype.send = function(...rest) {
+      this.addEventListener('load', () => {
+        try {
+          if (USAGE_API_RE.test(this.__museppUrl || '') && !USAGE_API_SKIP_RE.test(this.__museppUrl || '')) {
+            if (typeof this.responseText === 'string') emitNet(this.responseText);
+          }
+        } catch {}
+      });
+      return origSend.apply(this, rest);
+    };
+  }
+
+  function scanSsrUsage() {
+    if (window.__museppSsrScanned) return window.__museppSsrUsage || '';
+    window.__museppSsrScanned = true;
+    try {
+      for (const sc of qsa('script[type="application/json"]')) {
+        const txt = sc.textContent || '';
+        if (txt.length > 20 && txt.length < 3 * 1024 * 1024 && USAGE_NET_KW_RE.test(txt)) {
+          window.__museppSsrUsage = txt;
+          return txt;
+        }
+      }
+    } catch {}
+    return '';
+  }
+
+  function extractUsageCardText(root = document) {
+    // 1) 精确查找 “使用情况” / “Usage” 标题对应的紧凑卡片
+    for (const el of qsa('h1, h2, h3, h4, div, span, p', root)) {
+      if (!visible(el)) continue;
+      const t = norm(textOf(el));
+      if (!/^(?:使用情况|Usage)$/i.test(t)) continue;
+      let cur = el.parentElement;
+      for (let i = 0; i < 3 && cur && cur !== document.body; i++) {
+        const ct = textOf(cur);
+        if (ct.length >= 16 && ct.length <= 500 && /(?:已使用|已用|used|剩余|remaining|词元|tokens?|%)/i.test(ct)) {
+          return ct.replace(/\s+/g, ' ').trim().slice(0, 400);
+        }
+        cur = cur.parentElement;
+      }
+      const sib = el.nextElementSibling;
+      if (sib && visible(sib)) {
+        const st = textOf(sib);
+        if (st.length >= 12 && st.length <= 500 && /(?:%|词元|tokens?)/i.test(st)) {
+          return st.replace(/\s+/g, ' ').trim().slice(0, 400);
+        }
+      }
+    }
+    // 2) 查找同时包含周限额/额外额度与百分比的最紧凑容器
+    const cards = [];
+    for (const el of qsa('div, section, article', root)) {
+      if (!visible(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 120 || r.height < 36) continue;
+      const t = textOf(el);
+      if (t.length < 16 || t.length > 520) continue;
+      if (/(?:使用情况|周限额|额外的使用额度|Weekly limit|Extra usage)/i.test(t) && /(?:\d+\s*%|词元|tokens?)/i.test(t)) {
+        cards.push(t.replace(/\s+/g, ' ').trim());
+      }
+    }
+    if (cards.length) {
+      cards.sort((a, b) => a.length - b.length);
+      return cards[0].slice(0, 400);
+    }
+    return '';
+  }
 
   function extractUsage(sel) {
     if (sel.usage) {
-      return qsa(sel.usage).map(textOf).filter(Boolean).join(' · ').slice(0, 140);
+      return qsa(sel.usage).map(textOf).filter(Boolean).join(' · ').slice(0, 240);
     }
+    // 优先读取当前可见的“使用情况”卡片（含两层周限额+额外额度）
+    const card = extractUsageCardText(document);
+    if (card) return card;
+
+    // 兜底放宽 DOM 扫描（支持最多 12 个子节点，最长 280 字）
     const candidates = [];
-    const nodes = qsa('span, div, p, a, button, small, label');
+    const nodes = qsa('span, div, p, a, button, small, label, section');
     for (const el of nodes) {
       if (!visible(el)) continue;
       const t = textOf(el);
-      if (!t || t.length < 4 || t.length > 100) continue;
-      if (el.children.length > 3) continue;
+      if (!t || t.length < 4 || t.length > 280) continue;
+      if (el.children.length > 12) continue;
       if (!USAGE_STRONG_RE.test(t)) continue;
+      if (el.closest('article') && !el.closest('[role="dialog"]')) continue;
       let best = t;
       const p = el.parentElement;
-      if (p && visible(p)) {
+      if (p && visible(p) && p.children.length <= 12) {
         const pt = textOf(p);
-        if (pt.length > t.length && pt.length <= 120 && USAGE_STRONG_RE.test(pt)) best = pt;
+        if (pt.length > t.length && pt.length <= 280 && USAGE_STRONG_RE.test(pt)) best = pt;
       }
       const r = el.getBoundingClientRect();
       let score = 0;
       if (/(?:词元|tokens?)/i.test(best)) score += 6;
+      if (/(?:额外的使用额度|周限额|weekly\s+limit|extra\s+usage)/i.test(best)) score += 6;
       if (/\d+\s*%/.test(best)) score += 4;
-      if (/(?:额外|已用|剩余|余|left|remaining|used)/i.test(best)) score += 4;
+      if (/(?:额外|已使用|已用|剩余|余|left|remaining|used)/i.test(best)) score += 4;
       if (/(?:\d{1,2}月\d{1,2}日|reset|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i.test(best)) score += 2;
+      if (el.closest('[role="dialog"]')) score += 5;
       if (r.left < window.innerWidth * 0.35 || r.top < 120 || r.bottom > window.innerHeight - 160) score += 2;
       candidates.push({ text: best.replace(/\s+/g, ' ').trim(), score });
     }
     candidates.sort((a, b) => b.score - a.score || a.text.length - b.text.length);
-    return candidates[0] ? candidates[0].text.slice(0, 140) : '';
+    return candidates[0] ? candidates[0].text.slice(0, 280) : '';
   }
+
+  function dispatchClick(el) {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    const o = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0 };
+    el.dispatchEvent(new PointerEvent('pointerdown', { ...o, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+    el.dispatchEvent(new MouseEvent('mousedown', o));
+    el.dispatchEvent(new PointerEvent('pointerup', { ...o, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+    el.dispatchEvent(new MouseEvent('mouseup', o));
+    el.click();
+    return true;
+  }
+
+  function closeSettingsDialog() {
+    const dialog = document.querySelector('[role="dialog"], [aria-modal="true"]');
+    if (dialog) {
+      const btn = Array.from(dialog.querySelectorAll('button, [role="button"]')).find(b => {
+        if (!visible(b)) return false;
+        const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).trim();
+        return /^(?:关闭|Close|Dismiss)$/i.test(lbl);
+      });
+      if (btn) { dispatchClick(btn); return true; }
+    }
+    const target = dialog || document.activeElement || document.body;
+    target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }));
+    return true;
+  }
+
+  function installDomUsageObserver() {
+    if (window.__museppDomObs || !document.body) return;
+    let timer = null;
+    const check = () => {
+      try {
+        const dialog = document.querySelector('[role="dialog"], [aria-modal="true"]');
+        if (!dialog || !visible(dialog)) return;
+        const txt = extractUsageCardText(dialog);
+        if (txt && txt !== window.__museppLastDomUsage) {
+          window.__museppLastDomUsage = txt;
+          console.log('__MUSEPP_USAGE_DOM__' + txt);
+        }
+      } catch {}
+    };
+    const obs = new MutationObserver(() => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(check, 600);
+    });
+    obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+    window.__museppDomObs = obs;
+  }
+
+  installNetUsageHook();
+  installDomUsageObserver();
 
   function extractAvatar(sel) {
     if (sel.avatar) {
       const el = qsa(sel.avatar).filter(visible)[0] || qsa(sel.avatar)[0];
       return readElementAvatar(el);
     }
+    // 1) 精确优先：muse.ai 官方角色虚拟形象容器（如 [role="img"][aria-label="Muse虚拟形象"]）
+    const explicitContainers = qsa('[role="img"][aria-label*="Muse虚拟形象"], [role="img"][aria-label*="虚拟形象"], [role="img"][aria-label*="Muse avatar" i], [role="img"][aria-label*="avatar" i]');
+    for (const box of explicitContainers) {
+      if (!visible(box)) continue;
+      const res = readElementAvatar(box);
+      if (res) return res;
+    }
+
+    // 2) 通用启发式评分（绝不使用域名 muse.ai 加分，排除文件卡片/导航/弹窗/关联应用列表图标）
     const candidates = [];
-    for (const el of qsa('img, canvas, video')) {
+    for (const el of qsa('video, img, canvas')) {
       if (!visible(el)) continue;
+      if (el.closest('[data-testid*="file-card"], [data-testid*="attachment"], [data-testid*="nav-"], [role="dialog"], [role="list"]')) continue;
       const r = el.getBoundingClientRect();
+      // 跳过屏幕外的虚拟列表元素或左侧窄图标栏
+      if (r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left < 88) continue;
       const maxDim = Math.max(r.width, r.height);
       const minDim = Math.min(r.width, r.height);
-      if (minDim < 24 || maxDim > 320) continue;
+      if (minDim < 32 || maxDim > 320) continue;
       const ratio = r.width / r.height;
-      if (ratio < 0.7 || ratio > 1.45) continue;
+      if (ratio < 0.75 || ratio > 1.35) continue;
 
+      const rawSrc = el.currentSrc || el.src || '';
+      let srcPath = '';
+      if (rawSrc && /^https?:/i.test(rawSrc)) {
+        try { srcPath = new URL(rawSrc).pathname.toLowerCase(); } catch { srcPath = ''; }
+      }
+      const ancAria = (el.closest('[aria-label]')?.getAttribute('aria-label') || '').toLowerCase();
       const meta = [
         el.alt || '', el.title || '', el.className || '', el.id || '',
         el.getAttribute('data-testid') || '', el.getAttribute('aria-label') || '',
-        el.currentSrc || el.src || ''
+        ancAria, srcPath
       ].join(' ').toLowerCase();
-      if (/(?:favicon|wordmark|sprite|banner|emoji|sticker|meta-logo|facebook-logo)/i.test(meta)) continue;
+      if (/(?:favicon|wordmark|sprite|banner|emoji|sticker|meta-logo|facebook-logo|markdown\.|gmail|calendar|日历|关联)/i.test(meta)) continue;
+
+      const brRaw = getComputedStyle(el).borderRadius || '';
+      const br = parseFloat(brRaw) || 0;
+      const isRound = br >= minDim * 0.35 || /%/.test(brRaw) && br >= 35;
 
       let score = 0;
-      if (/(?:muse|avatar|agent|assistant|persona|profile|bot|头像)/i.test(meta)) score += 6;
-      if (el.tagName === 'VIDEO' || el.tagName === 'CANVAS') score += 3;
-      const br = parseFloat(getComputedStyle(el).borderRadius) || 0;
-      if (br >= 8) score += 2;
-      if (r.top < 140 || r.left < 320) score += 2;
-      if (r.width >= 36 && r.width <= 128) score += 2;
-      if (el.tagName === 'IMG' && /^data:image\/svg/i.test(el.currentSrc || el.src || '')) score -= 5;
-      if (score >= 4) {
+      if (/(?:虚拟形象|avatar|persona|agent|profile|bot|头像)/i.test(meta)) score += 10;
+      if (isRound) score += 5;
+      if (el.tagName === 'VIDEO' && el.readyState >= 2 && el.videoWidth > 0) score += 6;
+      if (el.tagName === 'IMG' && /^blob:/i.test(rawSrc) && el.complete && el.naturalWidth >= 120) score += 6;
+      if (r.top < 160 && r.width >= 40 && r.width <= 200) score += 4;
+      if (r.left > window.innerWidth * 0.6 && r.top < 240) score += 4;
+      if (el.tagName === 'IMG' && /^data:image\/svg/i.test(rawSrc)) score -= 6;
+      if (el.closest('[role="button"]') && isRound && r.top < 100 && r.width >= 36 && r.width <= 96) score += 4;
+
+      if (score >= 7) {
         const res = readElementAvatar(el);
         if (res) candidates.push({ score, res });
       }
@@ -449,7 +689,7 @@ const PAGE_HELPERS = String.raw`
   }
 
   window.__musepp = {
-    v: 6,
+    v: 8,
     captureBaseline(sel) {
       const input = findInput(sel.input);
       window.__museppBaseline = new Set(extractColumnBlocks(input));
@@ -552,7 +792,57 @@ const PAGE_HELPERS = String.raw`
       return false;
     },
     usage(sel) { return extractUsage(sel); },
-    avatar(sel) { return extractAvatar(sel); }
+    usageNet() { return window.__museppNetUsage || scanSsrUsage() || ''; },
+    avatar(sel) { return extractAvatar(sel); },
+    hasSettingsDialog() {
+      const d = document.querySelector('[role="dialog"], [aria-modal="true"]');
+      return !!(d && visible(d));
+    },
+    async probeUsageViaSettings(sel) {
+      const existing = extractUsage(sel);
+      if (existing) return existing;
+      const curDialog = document.querySelector('[role="dialog"], [aria-modal="true"]');
+      const alreadyOpen = !!(curDialog && visible(curDialog));
+      let opened = alreadyOpen;
+      if (!opened) {
+        // muse.ai 实测入口：[data-testid="hatch-dock-more"] -> [role="menuitem"](设置/Settings)
+        const dock = document.querySelector('[data-testid="hatch-dock-more"]')
+          || qsa('button, [role="button"]').find(el => visible(el) && /^(?:设置|Settings)$/i.test((el.getAttribute('aria-label') || el.getAttribute('title') || '').trim()));
+        if (dock) {
+          dispatchClick(dock);
+          await new Promise(r => setTimeout(r, 380));
+          if (document.querySelector('[role="dialog"], [aria-modal="true"]')) {
+            opened = true;
+          } else {
+            const item = qsa('[role="menuitem"]').find(el => visible(el) && /^(?:设置|Settings)/i.test(textOf(el)));
+            if (item) {
+              dispatchClick(item);
+              opened = true;
+            } else {
+              document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }));
+            }
+          }
+        }
+      }
+      if (!opened) return '';
+      let text = '';
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 220));
+        const d = document.querySelector('[role="dialog"], [aria-modal="true"]');
+        text = extractUsageCardText(d || document) || extractUsage(sel);
+        if (text && /(?:\d+\s*%|词元|tokens?)/i.test(text)) break;
+      }
+      if (!alreadyOpen) {
+        closeSettingsDialog();
+        await new Promise(r => setTimeout(r, 200));
+        if (document.querySelector('[role="dialog"], [aria-modal="true"]')) {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }));
+        }
+      }
+      return text;
+    },
+    closeSettings() { return closeSettingsDialog(); }
   };
 })();
 `;
@@ -633,6 +923,7 @@ class MuseManager {
     this.windows = new Map();  // museId -> BrowserWindow
     this.queues = new Map();   // museId -> Promise（同一账号串行发送）
     this.busy = new Set();
+    this.syncLocks = new Map(); // museId -> Promise（防并发重复同步/弹窗探测）
     this.netRequests = new Map(); // `${museId}:${requestId}` -> url
     this.quitting = false;
     this._usageTimer = setInterval(() => this.refreshAllUsage(), 60 * 1000);
@@ -675,17 +966,30 @@ class MuseManager {
     });
     win.webContents.on('console-message', (e, level, message) => {
       const msg = (e && e.message) || message || '';
-      if (typeof msg === 'string' && msg.startsWith('__MUSEPP_PICK__')) {
+      if (typeof msg !== 'string') return;
+      if (msg.startsWith('__MUSEPP_PICK__')) {
         try {
           const data = JSON.parse(msg.slice('__MUSEPP_PICK__'.length));
           this.emit('muse:picked', { museId, ...data });
         } catch {}
+      } else if (msg.startsWith('__MUSEPP_USAGE_DOM__')) {
+        const raw = msg.slice('__MUSEPP_USAGE_DOM__'.length).trim();
+        const usageInfo = raw ? parseUsageText(raw) : null;
+        if (usageInfo) this._applyProfilePatch(museId, win, { usageInfo });
+      } else if (msg.startsWith('__MUSEPP_USAGE_NET__')) {
+        const raw = msg.slice('__MUSEPP_USAGE_NET__'.length);
+        const found = extractFromNetworkText(raw);
+        if (found.usageInfo || found.avatarUrl) this._applyProfilePatch(museId, win, found);
       }
     });
     win.webContents.on('did-finish-load', () => {
       this.emit('muse:status', { museId, loaded: true });
       setTimeout(() => this.syncProfile(museId), 2000);
-      setTimeout(() => this.syncProfile(museId), 6000);
+      setTimeout(() => {
+        const m = this.store.getMuse(museId);
+        const needProbe = !!(m && !m.usageText && !win.isDestroyed() && !win.isVisible());
+        this.syncProfile(museId, { allowUiProbe: needProbe });
+      }, 6000);
     });
     win.webContents.on('did-navigate-in-page', () => {
       setTimeout(() => this.syncProfile(museId), 2000);
@@ -707,8 +1011,28 @@ class MuseManager {
         if (method === 'Network.responseReceived') {
           const url = (params.response && params.response.url) || '';
           const mime = (params.response && params.response.mimeType) || '';
-          if (/(?:json|graphql)/i.test(mime) || /graphql|api\/|quota|usage|token|billing|account|profile/i.test(url)) {
-            this.netRequests.set(key, url);
+          const headers = (params.response && params.response.headers) || {};
+          const lowerH = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
+          const rlLimit = Number(lowerH['x-ratelimit-limit-tokens']);
+          const rlRem = Number(lowerH['x-ratelimit-remaining-tokens']);
+          if (Number.isFinite(rlLimit) && rlLimit > 0 && Number.isFinite(rlRem) && rlRem >= 0) {
+            const pct = Math.max(0, Math.min(100, Math.round(((rlLimit - rlRem) / rlLimit) * 100)));
+            this._applyProfilePatch(museId, win, {
+              usageInfo: {
+                text: `已用 ${pct}% · 余 ${formatTokenCount(rlRem)}`,
+                percent: pct,
+                extra: false,
+                resetText: '',
+                raw: `ratelimit ${rlRem}/${rlLimit}`,
+                updatedAt: Date.now()
+              }
+            });
+          }
+          if ((/(?:json|graphql|javascript|text\/plain)/i.test(mime) && !/\.js(\?|$)/.test(url))
+            || /graphql|trpc|api\/|quota|usage|token|billing|account|profile|settings|entitlement|subscription|plan/i.test(url)) {
+            if (!/\/api\/falco|marketing\/.*pixel/i.test(url)) {
+              this.netRequests.set(key, url);
+            }
           }
         } else if (method === 'Network.loadingFinished') {
           const url = this.netRequests.get(key);
@@ -716,14 +1040,12 @@ class MuseManager {
           this.netRequests.delete(key);
           try {
             const body = await dbg.sendCommand('Network.getResponseBody', { requestId: params.requestId });
-            if (!body || !body.body || body.body.length > 512 * 1024) return;
+            if (!body || !body.body || body.body.length > 4 * 1024 * 1024) return;
             const raw = body.base64Encoded ? Buffer.from(body.body, 'base64').toString('utf8') : body.body;
-            let text = raw.trim();
-            if (text.startsWith('for (;;);')) text = text.slice(9).trim();
-            if (!text.startsWith('{') && !text.startsWith('[')) return;
-            const json = JSON.parse(text);
-            const found = extractFromNetworkJson(json);
-            await this._applyProfilePatch(museId, win, found);
+            const found = extractFromNetworkText(raw);
+            if (found.usageInfo || found.avatarUrl) {
+              await this._applyProfilePatch(museId, win, found);
+            }
           } catch {}
         } else if (method === 'Network.loadingFailed') {
           this.netRequests.delete(key);
@@ -855,20 +1177,86 @@ class MuseManager {
     );
   }
 
-  async syncProfile(museId, { forceAvatar = false } = {}) {
+  async syncProfile(museId, { forceAvatar = false, allowUiProbe = false } = {}) {
+    if (this.syncLocks.has(museId)) return this.syncLocks.get(museId);
+    const task = this._syncProfileImpl(museId, { forceAvatar, allowUiProbe }).finally(() => {
+      this.syncLocks.delete(museId);
+    });
+    this.syncLocks.set(museId, task);
+    return task;
+  }
+
+  async _waitPageHydrated(win) {
+    const wc = win.webContents;
+    if (win.isDestroyed() || wc.isDestroyed()) return;
+    if (wc.isLoading() || !wc.getURL() || wc.getURL() === 'about:blank') {
+      await new Promise(resolve => {
+        const t = setTimeout(resolve, 10000);
+        wc.once('did-finish-load', () => { clearTimeout(t); resolve(); });
+        wc.once('did-fail-load', () => { clearTimeout(t); resolve(); });
+      });
+    }
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline) {
+      if (win.isDestroyed() || wc.isDestroyed()) return;
+      try {
+        const ready = await wc.executeJavaScript(`!!(document.querySelector('[data-testid="hatch-dock-more"], textarea, [contenteditable="true"]') || (document.body && (document.body.innerText || '').trim().length > 40))`, true);
+        if (ready) break;
+      } catch {}
+      await sleep(350);
+    }
+  }
+
+  async _syncProfileImpl(museId, { forceAvatar = false, allowUiProbe = false } = {}) {
     const muse = this.store.getMuse(museId);
     if (!muse) return { ok: false, error: 'Muse 不存在' };
     const win = this.windows.get(museId);
     if (!win || win.isDestroyed()) return { ok: false, error: '网页窗口尚未打开' };
     try {
+      await this._waitPageHydrated(win);
+      if (win.isDestroyed()) return { ok: false, error: '网页窗口已关闭' };
       const sel = this._sel(museId);
       const result = await this._exec(museId, `(() => {
         const s = ${sel};
-        return { usage: window.__musepp.usage(s), avatar: window.__musepp.avatar(s) };
+        return { usage: window.__musepp.usage(s), usageNet: window.__musepp.usageNet(), avatar: window.__musepp.avatar(s) };
       })()`);
-      const usageInfo = result && result.usage ? parseUsageText(result.usage) : null;
-      const avatarDataUrl = result && result.avatar && result.avatar.dataUrl ? result.avatar.dataUrl : '';
-      const avatarUrl = result && result.avatar && result.avatar.url ? result.avatar.url : '';
+      let usageInfo = result && result.usage ? parseUsageText(result.usage) : null;
+      let netAvatarUrl = '';
+      if (!usageInfo || usageInfo.percent === null) {
+        if (result && result.usageNet) {
+          const foundNet = extractFromNetworkText(result.usageNet);
+          if (foundNet.usageInfo) usageInfo = foundNet.usageInfo;
+          if (foundNet.avatarUrl) netAvatarUrl = foundNet.avatarUrl;
+        }
+      }
+      let avatarDataUrl = result && result.avatar && result.avatar.dataUrl ? result.avatar.dataUrl : '';
+      let avatarUrl = (result && result.avatar && result.avatar.url ? result.avatar.url : '') || netAvatarUrl;
+
+      // 若仍未拿到额度（或用户显式点击“同步”），在不干扰发送任务的前提下通过设置弹窗自动读取
+      const needProbe = (!usageInfo || usageInfo.percent === null) || allowUiProbe;
+      const canProbe = !this.busy.has(museId) && (!win.isVisible() || allowUiProbe);
+      if (needProbe && canProbe) {
+        let probedText = '';
+        try {
+          probedText = await this._exec(museId, `window.__musepp.probeUsageViaSettings(${sel})`);
+        } catch {}
+        if (!probedText && !win.isDestroyed()) {
+          try {
+            const wc = win.webContents;
+            wc.sendInputEvent({ type: 'keyDown', keyCode: ',', modifiers: ['control'] });
+            wc.sendInputEvent({ type: 'char', keyCode: ',', modifiers: ['control'] });
+            wc.sendInputEvent({ type: 'keyUp', keyCode: ',', modifiers: ['control'] });
+            await sleep(900);
+            probedText = await this._exec(museId, `window.__musepp.usage(${sel})`);
+            await this._exec(museId, `window.__musepp.closeSettings()`).catch(() => {});
+          } catch {}
+        }
+        if (probedText) {
+          const probedInfo = parseUsageText(probedText);
+          if (probedInfo && (probedInfo.percent !== null || !usageInfo)) usageInfo = probedInfo;
+        }
+      }
+
       await this._applyProfilePatch(museId, win, { usageInfo, avatarUrl, avatarDataUrl }, forceAvatar);
       const latest = this.store.getMuse(museId);
       return {

@@ -15,7 +15,7 @@ console.log('✔ 语法检查通过');
 const { Store } = require('../src/main/store');
 const { Orchestrator } = require('../src/main/orchestrator');
 const { retrieve } = require('../src/main/knowledge');
-const { formatTokenCount, parseUsageText, extractFromNetworkJson } = require('../src/main/museProfile');
+const { formatTokenCount, formatResetDate, parseUsageText, extractFromNetworkJson, extractFromNetworkText } = require('../src/main/museProfile');
 const { parseGeminiCommanderOutput } = require('../src/main/geminiCommander');
 const { startLocalApi } = require('../src/main/localApi');
 const assert = require('assert');
@@ -143,6 +143,32 @@ const assert = require('assert');
   assert.strictEqual(net.usageInfo.extra, true);
   assert.ok(net.usageInfo.text.includes('9.7 亿个词元'));
   assert.ok(net.usageInfo.text.includes('12月30日'));
+  // 两层真实 muse.ai 文案（含 \u00a0 不间断空格）
+  const uTwoFull = parseUsageText('使用情况 免费版 周限额重置时间：12月28日 已使用 100% 额外的使用额度 从不过期 已使用 0%（剩余 309\u00a0亿个词元） 升级');
+  assert.strictEqual(uTwoFull.extra, true);
+  assert.strictEqual(uTwoFull.percent, 0);
+  assert.strictEqual(uTwoFull.resetText, '12月28日');
+  assert.strictEqual(uTwoFull.text, '额外 0% · 余 309 亿个词元');
+  const uTwoPartial = parseUsageText('使用情况 免费版 周限额重置时间：12月30日 已使用 12% 额外的使用额度 从不过期 已使用 0%（剩余 309\u00a0亿个词元）');
+  assert.strictEqual(uTwoPartial.extra, false);
+  assert.strictEqual(uTwoPartial.percent, 12);
+  assert.strictEqual(uTwoPartial.resetText, '12月30日');
+  assert.strictEqual(uTwoPartial.text, '已用 12% · 余 309 亿个词元 · 12月30日');
+  // 多行 NDJSON + for (;;); + 数字型 Unix 时间戳重置时间 + 两层 JSON 合并
+  const ts20261228 = Math.floor(Date.UTC(2026, 11, 28, 8, 0, 0) / 1000);
+  assert.strictEqual(formatResetDate(ts20261228), '12月28日');
+  const ndjson = 'for (;;);\n' + JSON.stringify({ ok: true }) + '\n' + JSON.stringify({
+    data: {
+      weeklyQuota: { usedPercent: 100, resetTime: ts20261228 },
+      extraUsage: { usedPercent: 0, remainingTokens: 30900000000 }
+    }
+  });
+  const ndRes = extractFromNetworkText(ndjson);
+  assert.ok(ndRes.usageInfo);
+  assert.strictEqual(ndRes.usageInfo.extra, true);
+  assert.strictEqual(ndRes.usageInfo.percent, 0);
+  assert.strictEqual(ndRes.usageInfo.resetText, '12月28日');
+  assert.strictEqual(ndRes.usageInfo.text, '额外 0% · 余 309 亿个词元');
   console.log('✔ Muse 头像与额度解析');
 
   assert.ok(retrieve(store, g.id, '色调').includes('暖色调'));
