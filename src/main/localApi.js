@@ -63,6 +63,7 @@ function startLocalApi({ store, muses, orchestrator, port }) {
           muses: store.data.muses.map(m => ({
             id: m.id,
             name: m.name,
+            remoteName: m.remoteName || '',
             role: m.role,
             url: m.url,
             usageText: m.usageText || '',

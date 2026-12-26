@@ -34,15 +34,42 @@ object MuseProfile {
         """(?:reset|renew|expire|period_end|cycle_end|reset_at|reset_time|reset_date)""",
         RegexOption.IGNORE_CASE
     )
+    private val NON_QUOTA_RATIO_RE = Regex(
+        """(?:aspect|pixel|width|height|size|frame|video|image|audio|compress|sample|zoom|scale|device|screen|bitrate|fps|id|time|timestamp|ms|sec|epoch|count|index|version)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun isValidPercent(n: Double?): Boolean =
+        n != null && n.isFinite() && n in 0.0..100.0
 
     private fun normSpace(s: String): String =
         s.replace(Regex("[\u00a0\u200b\u200c\u200d]+"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
 
-    private fun fmtPct(n: Double): String =
-        if (abs(n - n.roundToInt()) < 0.05) n.roundToInt().toString()
+    private fun fmtPct(n: Double): String {
+        if (!isValidPercent(n)) return ""
+        return if (abs(n - n.roundToInt()) < 0.05) n.roundToInt().toString()
         else String.format(Locale.US, "%.1f", n).removeSuffix(".0")
+    }
+
+    fun isValidUsageInfo(info: JSONObject?): Boolean {
+        if (info == null) return false
+        val text = normSpace(info.optString("text", ""))
+        if (text.isEmpty()) return false
+        val hasPct = !info.isNull("percent") && info.opt("percent") != JSONObject.NULL
+        val pctVal = if (hasPct) info.optDouble("percent", Double.NaN) else null
+        if (hasPct && !isValidPercent(pctVal)) return false
+        for (m in Regex("""(\d+(?:\.\d+)?)\s*%""").findAll(text)) {
+            val rawNum = m.groupValues[1]
+            val intPart = rawNum.substringBefore('.')
+            val v = rawNum.toDoubleOrNull()
+            if (intPart.length > 3 || v == null || !v.isFinite() || v < 0.0 || v > 100.0) return false
+        }
+        return (hasPct && isValidPercent(pctVal)) ||
+            info.optString("resetText").isNotEmpty() ||
+            Regex("""(?:\d{1,3}(?:\.\d+)?\s*%|词元|tokens?)""", RegexOption.IGNORE_CASE).containsMatchIn(text)
+    }
 
     fun formatTokenCount(n: Double): String {
         if (!n.isFinite() || n < 0) return ""
@@ -107,27 +134,30 @@ object MuseProfile {
     }
 
     private fun extractPercentFromText(s: String): Pair<Double?, Boolean> {
+        fun validPct(raw: String): Double? {
+            if (raw.isEmpty()) return null
+            val v = raw.toDoubleOrNull() ?: return null
+            return if (v.isFinite() && v in 0.0..100.0) v else null
+        }
         val zhExtra = Regex("""额外(?:的?(?:使用)?额度)?\s*(\d{1,3}(?:\.\d+)?)\s*%""").find(s)
         val zhUsed = Regex("""(?:已使用|已用|使用|消耗)\s*(\d{1,3}(?:\.\d+)?)\s*%""").find(s)
         val zhRemPct = Regex("""(?:剩余|余)\s*(\d{1,3}(?:\.\d+)?)\s*%""").find(s)
         val enExtra = Regex(
-            """(?:extra|additional|bonus)\s*(?:usage\s*)?(\d{1,3}(?:\.\d+)?)\s*%|(\d{1,3}(?:\.\d+)?)\s*%\s*(?:extra|additional|bonus)""",
+            """(?:extra|additional|bonus)\s*(?:usage\s*)?(\d{1,3}(?:\.\d+)?)\s*%|(?:^|[^\d.])(\d{1,3}(?:\.\d+)?)\s*%\s*(?:extra|additional|bonus)""",
             RegexOption.IGNORE_CASE
         ).find(s)
-        val enUsed = Regex("""(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used|consumed|spent)""", RegexOption.IGNORE_CASE).find(s)
-        val enLeft = Regex("""(\d{1,3}(?:\.\d+)?)\s*%\s*(?:left|remaining)""", RegexOption.IGNORE_CASE).find(s)
-        val anyPct = Regex("""(\d{1,3}(?:\.\d+)?)\s*%""").find(s)
+        val enUsed = Regex("""(?:^|[^\d.])(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used|consumed|spent)""", RegexOption.IGNORE_CASE).find(s)
+        val enLeft = Regex("""(?:^|[^\d.])(\d{1,3}(?:\.\d+)?)\s*%\s*(?:left|remaining)""", RegexOption.IGNORE_CASE).find(s)
+        val anyPct = Regex("""(?:^|[^\d.])(\d{1,3}(?:\.\d+)?)\s*%""").find(s)
 
-        return when {
-            zhExtra != null -> min(100.0, zhExtra.groupValues[1].toDouble()) to true
-            enExtra != null -> min(100.0, enExtra.groupValues[1].ifEmpty { enExtra.groupValues[2] }.toDouble()) to true
-            zhUsed != null -> min(100.0, zhUsed.groupValues[1].toDouble()) to false
-            enUsed != null -> min(100.0, enUsed.groupValues[1].toDouble()) to false
-            zhRemPct != null -> (100.0 - zhRemPct.groupValues[1].toDouble()).coerceIn(0.0, 100.0) to false
-            enLeft != null -> (100.0 - enLeft.groupValues[1].toDouble()).coerceIn(0.0, 100.0) to false
-            anyPct != null -> min(100.0, anyPct.groupValues[1].toDouble()) to false
-            else -> null to false
-        }
+        zhExtra?.let { validPct(it.groupValues[1])?.let { v -> return v to true } }
+        enExtra?.let { validPct(it.groupValues[1].ifEmpty { it.groupValues[2] })?.let { v -> return v to true } }
+        zhUsed?.let { validPct(it.groupValues[1])?.let { v -> return v to false } }
+        enUsed?.let { validPct(it.groupValues[1])?.let { v -> return v to false } }
+        zhRemPct?.let { validPct(it.groupValues[1])?.let { v -> return (((100.0 - v) * 10.0).roundToInt() / 10.0) to false } }
+        enLeft?.let { validPct(it.groupValues[1])?.let { v -> return (((100.0 - v) * 10.0).roundToInt() / 10.0) to false } }
+        anyPct?.let { validPct(it.groupValues[1])?.let { v -> return v to false } }
+        return null to false
     }
 
     private fun extractRemainingTokensText(s: String): String {
@@ -259,7 +289,7 @@ object MuseProfile {
         return !Regex("""(?:favicon|logo|brand|wordmark|sprite|banner|placeholder|\.svg(?:$|\?))""", RegexOption.IGNORE_CASE).containsMatchIn(s)
     }
 
-    private fun scoreUsageInfo(info: JSONObject?): Int {
+    fun scoreUsageInfo(info: JSONObject?): Int {
         if (info == null) return 0
         val t = info.optString("text", "")
         if (t.isEmpty()) return 0
@@ -412,11 +442,28 @@ object MuseProfile {
                                     Regex("""remaining|left|available|balance""").containsMatchIn(lk) && !Regex("""percent|pct|ratio""").containsMatchIn(lk) -> remaining = n
                                     Regex("""limit|total|allowance|cap|max""").containsMatchIn(lk) && !Regex("""percent|pct|ratio""").containsMatchIn(lk) -> total = n
                                     Regex("""percent|pct|ratio|utilization""").containsMatchIn(lk) -> {
-                                        if (Regex("""additional|extra|bonus|overage""").containsMatchIn(lk)) extra = true
-                                        percent = if (n > 0 && n <= 1 && Regex("""ratio|utilization""").containsMatchIn(lk))
-                                            (n * 100.0).roundToInt().toDouble()
-                                        else
-                                            (n * 10.0).roundToInt() / 10.0
+                                        if (!NON_QUOTA_RATIO_RE.containsMatchIn(lk)) {
+                                            when {
+                                                lk.contains("ratio") -> if (n in 0.0..1.0) {
+                                                    if (Regex("""additional|extra|bonus|overage""").containsMatchIn(lk)) extra = true
+                                                    percent = (n * 1000.0).roundToInt() / 10.0
+                                                }
+                                                lk.contains("utilization") -> when {
+                                                    n in 0.0..1.0 -> {
+                                                        if (Regex("""additional|extra|bonus|overage""").containsMatchIn(lk)) extra = true
+                                                        percent = (n * 1000.0).roundToInt() / 10.0
+                                                    }
+                                                    n > 1.0 && n <= 100.0 -> {
+                                                        if (Regex("""additional|extra|bonus|overage""").containsMatchIn(lk)) extra = true
+                                                        percent = (n * 10.0).roundToInt() / 10.0
+                                                    }
+                                                }
+                                                n in 0.0..100.0 -> {
+                                                    if (Regex("""additional|extra|bonus|overage""").containsMatchIn(lk)) extra = true
+                                                    percent = (n * 10.0).roundToInt() / 10.0
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -425,11 +472,12 @@ object MuseProfile {
                         val tVal = total
                         val uVal = used
                         val rVal = remaining
-                        if (percent == null && tVal != null && tVal > 0 && uVal != null) {
-                            percent = min(100.0, (uVal / tVal * 100.0).roundToInt().toDouble())
-                        } else if (percent == null && tVal != null && tVal > 0 && rVal != null) {
+                        if (percent == null && tVal != null && tVal > 0 && uVal != null && uVal >= 0 && uVal <= tVal * 1.05) {
+                            percent = (uVal / tVal * 100.0).coerceIn(0.0, 100.0).roundToInt().toDouble()
+                        } else if (percent == null && tVal != null && tVal > 0 && rVal != null && rVal >= 0 && rVal <= tVal * 1.05) {
                             percent = (100.0 - rVal / tVal * 100.0).coerceIn(0.0, 100.0).roundToInt().toDouble()
                         }
+                        if (!isValidPercent(percent)) percent = null
 
                         val pct = percent
                         val showRem = rVal ?: (if (tVal != null && uVal != null && tVal >= uVal) tVal - uVal else extraTokens)

@@ -764,6 +764,142 @@ select:focus-visible,
   padding: 0;
 }
 .msg-img-actions button:hover { text-decoration: underline; }
+.msg-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.msg-att-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 300px;
+  padding: 8px 12px;
+  border-radius: var(--radius-buttons);
+  border: 1px solid var(--color-border);
+  background: var(--color-white-card);
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  color: var(--color-ink);
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast), transform var(--transition-fast);
+}
+.msg-att-card:hover {
+  border-color: var(--color-corporate-blue);
+  box-shadow: var(--shadow-md);
+  transform: translateY(-1px);
+}
+.msg-att-card .ic { width: 16px; height: 16px; color: var(--color-corporate-blue); flex: none; }
+.msg-att-name {
+  font-size: var(--text-label);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.msg.self .msg-att-card {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: rgba(255, 255, 255, 0.35);
+}
+.msg.self .msg-images { justify-content: flex-end; }
+.msg.self .msg-attachments { justify-content: flex-end; }
+.composer.drag-over .composer-box {
+  border-color: var(--color-corporate-blue);
+  background: var(--color-corporate-blue-soft);
+}
+.composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
+  padding: 4px 6px 4px 4px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-buttons);
+  background: var(--color-slate-mist);
+  font-size: var(--text-label);
+  color: var(--color-ink-secondary);
+}
+.att-chip img {
+  width: 26px;
+  height: 26px;
+  border-radius: 5px;
+  object-fit: cover;
+  flex: none;
+}
+.att-chip .att-chip-ic {
+  width: 26px;
+  height: 26px;
+  border-radius: 5px;
+  background: var(--color-corporate-blue-soft);
+  color: var(--color-corporate-blue);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.att-chip .att-chip-ic .ic { width: 14px; height: 14px; }
+.att-chip-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.att-chip-del {
+  border: 0;
+  background: transparent;
+  color: var(--color-slate);
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex: none;
+}
+.att-chip-del:hover { background: var(--color-danger-soft); color: var(--color-danger); }
+.composer-attach {
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: var(--radius-buttons);
+  background: transparent;
+  color: var(--color-slate);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex: none;
+  margin-bottom: 1px;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+.composer-attach:hover { background: var(--color-slate-mist); color: var(--color-corporate-blue); }
+
+/* Muse 互联向导 */
+.peer-list { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.peer-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-cards);
+  background: var(--color-white-card);
+  box-shadow: var(--shadow-sm);
+}
+.peer-row .grow { flex: 1; min-width: 0; }
+.peer-row .peer-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-body-sm);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+.peer-row .peer-sub { font-size: var(--text-label); color: var(--color-slate); margin-top: 2px; }
+.peer-ops { display: flex; align-items: center; gap: 6px; flex: none; }
 .mcp-box {
   background: var(--color-white-card);
   border: 1px solid var(--color-border);

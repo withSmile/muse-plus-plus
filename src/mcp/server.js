@@ -48,7 +48,12 @@ const TOOLS = [
         },
         images: {
           type: 'array',
-          description: '可选：要附带到群消息里的本地图片绝对路径列表',
+          description: '可选：要附带并上传给目标成员的本地图片绝对路径列表',
+          items: { type: 'string' }
+        },
+        attachments: {
+          type: 'array',
+          description: '可选：要附带并上传给目标成员的本地文件/视频绝对路径列表',
           items: { type: 'string' }
         },
         waitForReplies: {
@@ -141,6 +146,7 @@ async function handleToolCall(name, args = {}) {
         task: args.task || '',
         assignments: Array.isArray(args.assignments) ? args.assignments : [],
         images: Array.isArray(args.images) ? args.images : [],
+        attachments: Array.isArray(args.attachments) ? args.attachments : [],
         waitForReplies: args.waitForReplies !== false
       });
     case 'muse_ask_member':

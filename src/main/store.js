@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { pathToFileURL } = require('url');
 
 const uid = (p = '') => p + crypto.randomBytes(6).toString('hex');
 
@@ -72,6 +73,21 @@ class Store {
         defaultSelectors: { ...DEFAULT_SELECTORS, ...((raw.settings || {}).defaultSelectors || {}) } };
       for (const k of ['muses', 'groups']) raw[k] = raw[k] || [];
       for (const k of ['messages', 'knowledge', 'files']) raw[k] = raw[k] || {};
+      // 清理历史上被未加载完成的设置弹窗或异常长数字百分比覆盖的脏额度文本
+      for (const m of raw.muses) {
+        if (!m || !m.usageText) continue;
+        const info = m.usageInfo || {};
+        const pctMatches = Array.from(String(m.usageText).matchAll(/(\d+(?:\.\d+)?)\s*%/g));
+        const hasBadPctText = pctMatches.some(x => x[1].split('.')[0].length > 3 || Number(x[1]) > 100);
+        const hasBadPctNum = typeof info.percent === 'number' && (!Number.isFinite(info.percent) || info.percent < 0 || info.percent > 100);
+        const hasValidQuota = (typeof info.percent === 'number' && Number.isFinite(info.percent) && info.percent >= 0 && info.percent <= 100)
+          || !!info.resetText
+          || /(?:\d{1,3}(?:\.\d+)?\s*%|词元|tokens?)/i.test(m.usageText);
+        if (hasBadPctText || hasBadPctNum || !hasValidQuota) {
+          m.usageText = '';
+          m.usageInfo = null;
+        }
+      }
       // 清理上次退出/重启时残留的 pending / streaming 状态
       for (const list of Object.values(raw.messages)) {
         if (!Array.isArray(list)) continue;
@@ -113,6 +129,7 @@ class Store {
       url: input.url || this.data.settings.defaultMuseUrl,
       partition: 'persist:muse-' + id, // 每个账号独立的 Cookie / 登录态
       selectors: { ...this.data.settings.defaultSelectors, ...(input.selectors || {}) },
+      remoteName: input.remoteName || '',
       usageText: '',
       usageInfo: null,
       avatarSource: input.avatar ? 'manual' : '',
@@ -144,7 +161,7 @@ class Store {
   // ---------- 群 ----------
   addGroup({ name, memberIds = [] }) {
     const g = { id: uid('g_'), name: name || '新群聊', memberIds, pinned: false,
-      mode: 'commander', createdAt: Date.now() };
+      mode: 'commander', peerLinks: [], createdAt: Date.now() };
     this.data.groups.push(g);
     this.data.messages[g.id] = [];
     this.data.knowledge[g.id] = [];
@@ -217,7 +234,46 @@ class Store {
     const name = path.basename(srcPath);
     const dest = path.join(dir, id + '_' + name);
     fs.copyFileSync(srcPath, dest);
-    const f = { id, name, path: dest, size: fs.statSync(dest).size, addedAt: Date.now() };
+    const mime = guessMime(name);
+    const f = {
+      id, name, path: dest, size: fs.statSync(dest).size,
+      url: pathToFileURL(dest).href,
+      mime,
+      isImage: mime.startsWith('image/'),
+      isVideo: mime.startsWith('video/'),
+      addedAt: Date.now()
+    };
+    (this.data.files[groupId] = this.data.files[groupId] || []).push(f);
+    this.save();
+    return f;
+  }
+
+  addFileFromBuffer(groupId, filename, buffer, { mime = '' } = {}) {
+    const dir = path.join(this.filesDir, groupId);
+    fs.mkdirSync(dir, { recursive: true });
+    const id = uid('f_');
+    const inferredMime = mime || guessMime(filename);
+    const extByMime = {
+      'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif',
+      'video/mp4': '.mp4', 'video/webm': '.webm', 'text/plain': '.txt', 'text/markdown': '.md',
+      'application/pdf': '.pdf', 'application/json': '.json'
+    };
+    let safeName = String(filename || 'attachment').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/\s+/g, '_').trim();
+    if (!safeName || safeName === '.' || safeName === '..') safeName = 'attachment';
+    safeName = safeName.slice(0, 120);
+    if (!path.extname(safeName) && extByMime[inferredMime]) {
+      safeName += extByMime[inferredMime];
+    }
+    const dest = path.join(dir, id + '_' + safeName);
+    fs.writeFileSync(dest, buffer);
+    const f = {
+      id, name: safeName, path: dest, size: buffer.length,
+      url: pathToFileURL(dest).href,
+      mime: inferredMime,
+      isImage: inferredMime.startsWith('image/'),
+      isVideo: inferredMime.startsWith('video/'),
+      addedAt: Date.now()
+    };
     (this.data.files[groupId] = this.data.files[groupId] || []).push(f);
     this.save();
     return f;
@@ -232,4 +288,15 @@ class Store {
   }
 }
 
-module.exports = { Store, DEFAULT_SELECTORS, uid };
+function guessMime(name = '') {
+  const ext = path.extname(String(name)).toLowerCase();
+  const map = {
+    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif',
+    '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime',
+    '.txt': 'text/plain', '.md': 'text/markdown', '.csv': 'text/csv', '.json': 'application/json',
+    '.srt': 'text/plain', '.pdf': 'application/pdf', '.zip': 'application/zip'
+  };
+  return map[ext] || 'application/octet-stream';
+}
+
+module.exports = { Store, DEFAULT_SELECTORS, uid, guessMime };

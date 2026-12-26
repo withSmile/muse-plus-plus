@@ -2,18 +2,20 @@
 // 通过注入脚本向网页输入消息、多策略等待并读取 AI 回复，并自动同步头像与额度。
 const fs = require('fs');
 const path = require('path');
-const { BrowserWindow } = require('electron');
-const { parseUsageText, extractFromNetworkText, formatTokenCount } = require('./museProfile');
+const crypto = require('crypto');
+const { pathToFileURL } = require('url');
+const { BrowserWindow, clipboard, nativeImage } = require('electron');
+const { parseUsageText, extractFromNetworkText, formatTokenCount, isValidUsageInfo, scoreUsageInfo } = require('./museProfile');
 const { getIconPath } = require('./paths');
 
 const ICON_PATH = getIconPath();
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-// 注入到 Muse 网页中的辅助函数（v8：支持通用锚点后置读取、两层使用情况卡片、SSR/fetch/XHR 被动捕获、设置弹窗静默探测与精准角色头像/blob/video提取）
+// 注入到 Muse 网页中的辅助函数（v9：支持通用锚点后置读取、图片/视频/文件附件捕获、异步生成态检测、上传预览、remoteName 与 Muse 互联辅助）
 const PAGE_HELPERS = String.raw`
 (() => {
-  if (window.__musepp && window.__musepp.v === 8) return;
+  if (window.__musepp && window.__musepp.v === 9) return;
   const visible = el => {
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
@@ -206,12 +208,126 @@ const PAGE_HELPERS = String.raw`
   }
 
   function collectFollowingText(anchorEl, anchors, bounds, composerRoot) {
+    return collectFollowingBundle(anchorEl, anchors, bounds, composerRoot).text;
+  }
+
+  function isExcludedMedia(el, composerRoot) {
+    if (!el || !visible(el)) return true;
+    if (composerRoot && (composerRoot === el || composerRoot.contains(el))) return true;
+    if (el.closest('nav, aside, [role="dialog"], [role="img"][aria-label*="虚拟形象"], [role="img"][aria-label*="avatar" i]')) return true;
+    if (el.closest('[data-testid*="dock-overflow-artifact"], [data-testid*="nav-"]')) return true;
+    // 排除顶部头像按钮（Astro / smile 等）
+    const topBtn = el.closest('[role="button"][aria-label]');
+    if (topBtn && topBtn.getBoundingClientRect().top < 96 && el.getBoundingClientRect().height <= 80) return true;
+    const src = String(el.currentSrc || el.src || '');
+    if (/\/images\/activity-icons\//i.test(src)) return true;
+    return false;
+  }
+
+  function exportImageMediaDataUrl(img, maxEdge = 1600) {
+    try {
+      const w = img.naturalWidth, h = img.naturalHeight;
+      if (!w || !h) return '';
+      const scale = Math.min(1, maxEdge / Math.max(w, h));
+      const tw = Math.max(1, Math.round(w * scale));
+      const th = Math.max(1, Math.round(h * scale));
+      const c = document.createElement('canvas');
+      c.width = tw; c.height = th;
+      c.getContext('2d').drawImage(img, 0, 0, tw, th);
+      const dataUrl = c.toDataURL('image/png');
+      return dataUrl && dataUrl.length > 200 ? dataUrl : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function mediaKeyOf(item) {
+    return [item.kind, item.name || '', item.aria || '', item.srcKey || ''].join('|');
+  }
+
+  function inferMediaName(el, kind, fallbackIdx) {
+    const rawLabel = (el.getAttribute('aria-label') || el.closest('[aria-label]')?.getAttribute('aria-label') || el.alt || el.title || '').trim();
+    const cleaned = rawLabel.replace(/^(?:打开生成的图片|打开图片|查看图片|下载文件|下载)\s*/i, '').replace(/原图$/, '').trim();
+    if (cleaned && cleaned.length <= 60) {
+      if (/\.[a-z0-9]{2,5}$/i.test(cleaned)) return cleaned;
+      return cleaned + (kind === 'video' ? '.mp4' : (kind === 'image' ? '.png' : ''));
+    }
+    return 'muse_' + kind + '_' + fallbackIdx + (kind === 'video' ? '.mp4' : (kind === 'image' ? '.png' : ''));
+  }
+
+  function collectMediaInContainer(root, composerRoot, out, seenKeys) {
+    if (!root || out.length >= 6) return;
+    // 1) 图片（优先匹配 muse.ai 官方附件卡片 [data-testid*="hatch-chat-attachment-presentation-image"]）
+    const imgs = qsa('[data-testid*="hatch-chat-attachment-presentation-image"] img, img', root);
+    for (const img of imgs) {
+      if (out.length >= 6) break;
+      if (isExcludedMedia(img, composerRoot)) continue;
+      const r = img.getBoundingClientRect();
+      if (Math.max(r.width, r.height) < 48 || !img.complete || img.naturalWidth < 80 || img.naturalHeight < 80) continue;
+      const src = img.currentSrc || img.src || '';
+      if (!src) continue;
+      const aria = (img.closest('[aria-label]')?.getAttribute('aria-label') || img.alt || '').trim();
+      const srcKey = src.startsWith('data:') ? src.slice(0, 64) + src.length : src;
+      const name = inferMediaName(img, 'image', out.length + 1);
+      const item = { kind: 'image', name, aria, srcKey, width: img.naturalWidth, height: img.naturalHeight };
+      if (/^data:image\//i.test(src)) item.dataUrl = src;
+      else if (/^blob:/i.test(src)) item.dataUrl = exportImageMediaDataUrl(img, 1600);
+      else if (/^https?:\/\//i.test(src)) item.url = src;
+      if (!item.dataUrl && !item.url) continue;
+      const k = mediaKeyOf(item);
+      if (seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      out.push(item);
+    }
+
+    // 2) 视频
+    for (const v of qsa('video', root)) {
+      if (out.length >= 6) break;
+      if (isExcludedMedia(v, composerRoot)) continue;
+      const r = v.getBoundingClientRect();
+      if (Math.max(r.width, r.height) < 48) continue;
+      const sourceEl = v.querySelector('source');
+      const src = v.currentSrc || v.src || (sourceEl && sourceEl.src) || '';
+      if (!src || /^blob:/i.test(src)) {
+        // blob 视频暂不支持直连下载，但保留 poster 或记录占位
+        if (v.poster && /^https?:\/\//i.test(v.poster)) {
+          const item = { kind: 'image', name: inferMediaName(v, 'image', out.length + 1), aria: v.getAttribute('aria-label') || '', srcKey: v.poster, url: v.poster };
+          const k = mediaKeyOf(item);
+          if (!seenKeys.has(k)) { seenKeys.add(k); out.push(item); }
+        }
+        continue;
+      }
+      if (!/^https?:\/\//i.test(src)) continue;
+      const item = { kind: 'video', name: inferMediaName(v, 'video', out.length + 1), aria: v.getAttribute('aria-label') || '', srcKey: src, url: src };
+      const k = mediaKeyOf(item);
+      if (!seenKeys.has(k)) { seenKeys.add(k); out.push(item); }
+    }
+
+    // 3) 文件卡片 / 下载链接
+    for (const card of qsa('[data-testid*="hatch-chat-file-card"], a[download]', root)) {
+      if (out.length >= 6) break;
+      if (isExcludedMedia(card, composerRoot)) continue;
+      const link = card.tagName === 'A' ? card : card.querySelector('a[href]');
+      const href = link ? (link.getAttribute('href') || link.href || '') : '';
+      const rawName = (card.getAttribute('download') || textOf(card).split(/\n/)[0] || '').trim().slice(0, 80);
+      if (!rawName && !href) continue;
+      if (!/^https?:\/\//i.test(href) && !/^data:/i.test(href)) continue;
+      const item = { kind: 'file', name: rawName || ('file_' + (out.length + 1)), aria: card.getAttribute('aria-label') || '', srcKey: href.slice(0, 120) };
+      if (/^data:/i.test(href)) item.dataUrl = href;
+      else item.url = href;
+      const k = mediaKeyOf(item);
+      if (!seenKeys.has(k)) { seenKeys.add(k); out.push(item); }
+    }
+  }
+
+  function collectFollowingBundle(anchorEl, anchors, bounds, composerRoot) {
     const pieces = [];
+    const media = [];
     const seen = new Set();
+    const seenMedia = new Set();
     let cur = anchorEl;
     for (let depth = 0; depth < 16 && cur && cur !== document.body; depth++) {
-      const tag = cur.tagName;
-      if (tag === 'MAIN') break;
+      if (cur.tagName === 'MAIN') break;
       let sib = cur.nextElementSibling;
       while (sib) {
         if (inChatColumn(sib, bounds, composerRoot) && !['HEADER', 'FOOTER', 'NAV', 'ASIDE'].includes(sib.tagName)) {
@@ -220,22 +336,73 @@ const PAGE_HELPERS = String.raw`
             seen.add(cleaned);
             pieces.push(cleaned);
           }
+          collectMediaInContainer(sib, composerRoot, media, seenMedia);
         }
         sib = sib.nextElementSibling;
       }
-      if (pieces.some(p => !isThinkingText(p))) break;
+      if (pieces.some(p => !isThinkingText(p)) || media.length) break;
       cur = cur.parentElement;
     }
-    return pieces.join('\n').trim();
+    return { text: pieces.join('\n').trim(), media };
   }
 
   function extractAfterAnchor(sentText, input) {
+    return extractBundleAfterAnchor(sentText, input).text;
+  }
+
+  function extractBundleAfterAnchor(sentText, input) {
     const composerRoot = findComposerRoot(input);
     const bounds = chatColumnBounds(input);
     const anchors = buildAnchors(sentText);
     const anchorEl = findLastAnchorElement(anchors, bounds, composerRoot);
-    if (!anchorEl) return '';
-    return collectFollowingText(anchorEl, anchors, bounds, composerRoot);
+    if (!anchorEl) return { text: '', media: [] };
+    return collectFollowingBundle(anchorEl, anchors, bounds, composerRoot);
+  }
+
+  function collectChatMediaKeys(input) {
+    const composerRoot = findComposerRoot(input);
+    const bounds = chatColumnBounds(input);
+    const list = [];
+    const seen = new Set();
+    for (const el of qsa('[data-testid*="hatch-chat-attachment-presentation-image"] img, [data-testid*="hatch-chat-file-card"], a[download], img, video')) {
+      if (isExcludedMedia(el, composerRoot)) continue;
+      if (!inChatColumn(el, bounds, composerRoot)) continue;
+      const r = el.getBoundingClientRect();
+      if (el.tagName === 'IMG' && (Math.max(r.width, r.height) < 48 || el.naturalWidth < 80)) continue;
+      const src = el.currentSrc || el.src || el.getAttribute('href') || '';
+      const aria = (el.closest('[aria-label]')?.getAttribute('aria-label') || el.alt || '').trim();
+      const k = [el.tagName, aria, src.startsWith('data:') ? src.slice(0, 64) + src.length : src].join('|');
+      if (!seen.has(k)) { seen.add(k); list.push(k); }
+    }
+    return new Set(list);
+  }
+
+  function collectFreshMedia(input) {
+    const base = window.__museppMediaBaseline;
+    const composerRoot = findComposerRoot(input);
+    const bounds = chatColumnBounds(input);
+    const out = [];
+    const seen = new Set();
+    for (const el of qsa('[data-testid*="hatch-chat-attachment-presentation-image"] img, img, video, [data-testid*="hatch-chat-file-card"], a[download]')) {
+      if (out.length >= 6) break;
+      if (isExcludedMedia(el, composerRoot) || !inChatColumn(el, bounds, composerRoot)) continue;
+      const r = el.getBoundingClientRect();
+      if ((el.tagName === 'IMG' || el.tagName === 'VIDEO') && Math.max(r.width, r.height) < 48) continue;
+      const src = el.currentSrc || el.src || el.getAttribute('href') || '';
+      const aria = (el.closest('[aria-label]')?.getAttribute('aria-label') || el.alt || '').trim();
+      const bk = [el.tagName, aria, src.startsWith('data:') ? src.slice(0, 64) + src.length : src].join('|');
+      if (base && base.has(bk)) continue;
+      collectMediaInContainer(el.parentElement || el, composerRoot, out, seen);
+    }
+    return out;
+  }
+
+  function isInterimProgressText(text, mediaCount) {
+    if (mediaCount > 0) return false;
+    const s = norm(text);
+    if (!s || s.length > 220) return false;
+    if (/(?:没收到|未收到|失败|出错|卡在|缺原图|无法|抱歉.*没|找不到|error|failed|missing)/i.test(s)) return false;
+    return /(?:生成中|正在生成|正在制作|正在处理|稍等|马上好|好了.*发群|我去生成|开始生成|正在重试|generating|working on it)/i.test(s);
   }
 
   function extractColumnBlocks(input) {
@@ -327,7 +494,86 @@ const PAGE_HELPERS = String.raw`
   function isGenerating(sel) {
     if (sel) return qsa(sel).some(visible);
     if (STOP_CANDIDATES.some(c => qsa(c).some(visible))) return true;
-    return qsa('button').some(b => visible(b) && /^(停止|停止生成|Stop|Stop generating)$/i.test(textOf(b)));
+    if (qsa('button').some(b => visible(b) && /^(停止|停止生成|Stop|Stop generating)$/i.test(textOf(b)))) return true;
+    // 识别 muse.ai 顶部角色状态（如 “正在生成 / 思考中 / 工作中”）
+    const statusBtn = qsa('[role="button"][aria-label]').find(b => {
+      if (!visible(b)) return false;
+      const r = b.getBoundingClientRect();
+      return r.top < 110 && r.left > 200;
+    });
+    if (statusBtn) {
+      const st = norm(textOf(statusBtn));
+      if (/(?:思考中|生成中|处理中|工作中|运行中|搜索中|thinking|generating|working)/i.test(st)) return true;
+    }
+    return false;
+  }
+
+  function extractRemoteName() {
+    // 1) 实测 muse.ai 顶部角色区：role="button" aria-label="Astro" / "smile"
+    const skip = /^(?:通话|邀请|Call|Invite|关闭|打开|设置|更多|返回|搜索|下载|空间|聊天|新建|动态|点子|目标|资源库|Muse\s*互联功能|打开并排聊天|关闭面板|附加文件|语音输入一条消息)/i;
+    for (const el of qsa('[role="button"][aria-label]')) {
+      if (!visible(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.top >= 110 || r.left < 200) continue;
+      const aria = norm(el.getAttribute('aria-label') || '');
+      if (!aria || aria.length > 32 || skip.test(aria)) continue;
+      return aria;
+    }
+    // 2) 兜底：宽屏右侧状态栏打开时，名字常位于虚拟形象容器正下方
+    const statusRe = /^(?:已连接|空闲中|在线|离线|思考中|生成中|处理中|工作中|Connected|Idle|Online|Offline|Muse虚拟形象|虚拟形象|设置|编辑|通话|邀请|关闭)$/i;
+    const avatarBoxes = qsa('[role="img"][aria-label*="Muse虚拟形象"], [role="img"][aria-label*="虚拟形象"], [role="img"][aria-label*="Muse avatar" i]');
+    for (const box of avatarBoxes) {
+      if (!visible(box)) continue;
+      let cur = box.parentElement;
+      for (let depth = 0; depth < 3 && cur && cur !== document.body; depth++) {
+        const r = cur.getBoundingClientRect();
+        if (r.width >= 460 || r.height >= 360) break;
+        const lines = (cur.innerText || '').split(/\n+/).map(norm).filter(Boolean);
+        for (const line of lines) {
+          if (line.length > 32 || statusRe.test(line) || skip.test(line)) continue;
+          return line;
+        }
+        cur = cur.parentElement;
+      }
+    }
+    return '';
+  }
+
+  function composerAttachmentInfo(sel) {
+    const input = findInput(sel.input);
+    const root = findComposerRoot(input);
+    if (!root) return { count: 0, uploading: false };
+    const thumbs = qsa('img, [data-testid*="attachment"], [data-testid*="preview"], [aria-label*="移除"], [aria-label*="删除附件"], [aria-label*="Remove"]', root)
+      .filter(el => visible(el) && !(el.tagName === 'IMG' && el.getBoundingClientRect().width < 20));
+    const uploading = qsa('[role="progressbar"], [aria-busy="true"], [class*="spinner" i], [class*="loading" i]', root).some(visible);
+    return { count: thumbs.length, uploading };
+  }
+
+  function clearComposerAttachments(sel) {
+    const input = findInput(sel.input);
+    const root = findComposerRoot(input);
+    if (!root) return 0;
+    let cleared = 0;
+    for (const b of qsa('button[aria-label*="移除"], button[aria-label*="删除"], button[aria-label*="Remove" i], button[aria-label*="关闭"]', root)) {
+      if (!visible(b)) continue;
+      b.click();
+      cleared++;
+    }
+    return cleared;
+  }
+
+  function installInviteClipboardHook() {
+    if (window.__museppClipHooked) return;
+    window.__museppClipHooked = true;
+    window.__museppInviteUrl = '';
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      const orig = navigator.clipboard.writeText.bind(navigator.clipboard);
+      navigator.clipboard.writeText = async text => {
+        const s = String(text || '');
+        if (/https:\/\/muse\.ai\/peer\//i.test(s)) window.__museppInviteUrl = s;
+        return orig(text).catch(() => {});
+      };
+    }
   }
 
   function findSend(sel, input) {
@@ -427,7 +673,7 @@ const PAGE_HELPERS = String.raw`
     return null;
   }
 
-  const USAGE_STRONG_RE = /(?:额外的使用额度|额外使用额度|周限额重置时间|使用情况|额外\s*\d|已使用\s*\d|已用\s*\d|剩余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:muse\s+)?(?:词元|token)|余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:muse\s+)?(?:词元|token)|weekly\s+limit|extra\s+usage|tokens?\s+remaining|\d+\s*%\s*(?:used|left|remaining)|[\d.,]+\s*[bmk]?\s*(?:muse\s+)?tokens?\s*(?:left|remaining|used)|[\d.,]+\s*[bmk]?\s*\/\s*[\d.,]+\s*[bmk]?\s*tokens?)/i;
+  const USAGE_STRONG_RE = /(?:额外的使用额度|额外使用额度|周限额重置时间|额外\s*\d|已使用\s*\d|已用\s*\d|剩余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:muse\s+)?(?:词元|token)|余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:muse\s+)?(?:词元|token)|weekly\s+limit|extra\s+usage|tokens?\s+remaining|\d+\s*%\s*(?:used|left|remaining)|[\d.,]+\s*[bmk]?\s*(?:muse\s+)?tokens?\s*(?:left|remaining|used)|[\d.,]+\s*[bmk]?\s*\/\s*[\d.,]+\s*[bmk]?\s*tokens?)/i;
   const USAGE_NET_KW_RE = /(?:quota|allowance|entitlement|weekly_limit|extra_usage|overage|used_percent|percent_used|remaining_tokens|token_usage|usage_limit|reset_time|reset_at|周限额|额外的使用额度|词元)/i;
   const USAGE_API_RE = /(?:graphql|trpc|\/api\/|quota|usage|token|billing|account|profile|settings|entitlement|subscription|plan)/i;
   const USAGE_API_SKIP_RE = /(?:\/api\/falco|marketing\/.*pixel|\/og-metadata)/i;
@@ -689,18 +935,21 @@ const PAGE_HELPERS = String.raw`
   }
 
   window.__musepp = {
-    v: 8,
+    v: 9,
     captureBaseline(sel) {
       const input = findInput(sel.input);
       window.__museppBaseline = new Set(extractColumnBlocks(input));
+      window.__museppMediaBaseline = collectChatMediaKeys(input);
       return window.__museppBaseline.size;
     },
     clearBaseline() {
       window.__museppBaseline = null;
+      window.__museppMediaBaseline = null;
     },
     snapshot(sel, sentText) {
       const input = findInput(sel.input);
       let lastText = '';
+      let media = [];
       let count = 0;
       let source = 'none';
 
@@ -708,63 +957,84 @@ const PAGE_HELPERS = String.raw`
       if (sel.assistantMessage) {
         const list = findMessages(sel.assistantMessage);
         count = list.length;
-        lastText = list.length ? (cleanReplyText(list[list.length - 1]) || textOf(list[list.length - 1])) : '';
+        if (list.length) {
+          const lastEl = list[list.length - 1];
+          lastText = cleanReplyText(lastEl) || textOf(lastEl);
+          const seenM = new Set();
+          collectMediaInContainer(lastEl, findComposerRoot(input), media, seenM);
+        }
         source = 'selector';
       } else {
-        // 2) 优先按发送锚点读取其后新出现的回复（不依赖混淆类名）
+        // 2) 优先按发送锚点读取其后新出现的回复与媒体
         if (sentText) {
-          const anchored = extractAfterAnchor(sentText, input);
-          if (anchored) {
-            lastText = anchored;
+          const bundle = extractBundleAfterAnchor(sentText, input);
+          if (bundle.text || bundle.media.length) {
+            lastText = bundle.text;
+            media = bundle.media;
             count = 1;
             source = 'anchor';
           }
         }
         // 3) 兼容标准语义类名
-        if (!lastText) {
+        if (!lastText && !media.length) {
           const list = findMessages('');
           if (list.length) {
             count = list.length;
-            lastText = cleanReplyText(list[list.length - 1]) || textOf(list[list.length - 1]);
+            const lastEl = list[list.length - 1];
+            lastText = cleanReplyText(lastEl) || textOf(lastEl);
+            const seenM = new Set();
+            collectMediaInContainer(lastEl, findComposerRoot(input), media, seenM);
             source = 'heuristic';
           }
         }
         // 4) 聊天列基线文本差分兜底
-        if (!lastText && sentText) {
+        if (!lastText && !media.length && sentText) {
           const diff = extractDiffBlocks(sentText, input);
-          if (diff) {
+          const freshM = collectFreshMedia(input);
+          if (diff || freshM.length) {
             lastText = diff;
+            media = freshM;
             count = 1;
             source = 'diff';
           }
         }
       }
 
-      const thinking = isThinkingText(lastText);
+      const thinking = isThinkingText(lastText) && !media.length;
       const generating = isGenerating(sel.generating) || thinking;
-      return { count, lastText, generating, thinking, source };
+      const interim = !generating && isInterimProgressText(lastText, media.length);
+      return { count, lastText, media, mediaCount: media.length, generating, thinking, interim, source };
     },
     pullLatest(sel, anchorText) {
       const input = findInput(sel.input);
       if (sel.assistantMessage) {
         const list = findMessages(sel.assistantMessage);
         if (list.length) {
-          const t = cleanReplyText(list[list.length - 1]) || textOf(list[list.length - 1]);
-          if (t && !isThinkingText(t)) return { text: t, source: 'selector' };
+          const lastEl = list[list.length - 1];
+          const t = cleanReplyText(lastEl) || textOf(lastEl);
+          const media = [];
+          collectMediaInContainer(lastEl, findComposerRoot(input), media, new Set());
+          if ((t && !isThinkingText(t)) || media.length) return { text: t, media, source: 'selector' };
         }
       }
       if (anchorText) {
-        const anchored = extractAfterAnchor(anchorText, input);
-        if (anchored && !isThinkingText(anchored)) return { text: anchored, source: 'anchor' };
+        const bundle = extractBundleAfterAnchor(anchorText, input);
+        if ((bundle.text && !isThinkingText(bundle.text)) || bundle.media.length) {
+          return { text: bundle.text, media: bundle.media, source: 'anchor' };
+        }
       }
       const list = findMessages('');
       if (list.length) {
-        const t = cleanReplyText(list[list.length - 1]) || textOf(list[list.length - 1]);
-        if (t && !isThinkingText(t)) return { text: t, source: 'heuristic' };
+        const lastEl = list[list.length - 1];
+        const t = cleanReplyText(lastEl) || textOf(lastEl);
+        const media = [];
+        collectMediaInContainer(lastEl, findComposerRoot(input), media, new Set());
+        if ((t && !isThinkingText(t)) || media.length) return { text: t, media, source: 'heuristic' };
       }
       const fallback = extractLastChatBlock(input);
-      if (fallback) return { text: fallback, source: 'column' };
-      return { text: '', source: 'none' };
+      const freshM = collectFreshMedia(input);
+      if (fallback || freshM.length) return { text: fallback, media: freshM, source: 'column' };
+      return { text: '', media: [], source: 'none' };
     },
     focusAndClear(sel) {
       const el = findInput(sel.input);
@@ -800,7 +1070,7 @@ const PAGE_HELPERS = String.raw`
     },
     async probeUsageViaSettings(sel) {
       const existing = extractUsage(sel);
-      if (existing) return existing;
+      if (existing && /(?:\d+\s*%|词元|tokens?)/i.test(existing)) return existing;
       const curDialog = document.querySelector('[role="dialog"], [aria-modal="true"]');
       const alreadyOpen = !!(curDialog && visible(curDialog));
       let opened = alreadyOpen;
@@ -810,7 +1080,7 @@ const PAGE_HELPERS = String.raw`
           || qsa('button, [role="button"]').find(el => visible(el) && /^(?:设置|Settings)$/i.test((el.getAttribute('aria-label') || el.getAttribute('title') || '').trim()));
         if (dock) {
           dispatchClick(dock);
-          await new Promise(r => setTimeout(r, 380));
+          await new Promise(r => setTimeout(r, 450));
           if (document.querySelector('[role="dialog"], [aria-modal="true"]')) {
             opened = true;
           } else {
@@ -826,7 +1096,7 @@ const PAGE_HELPERS = String.raw`
       }
       if (!opened) return '';
       let text = '';
-      const deadline = Date.now() + 4000;
+      const deadline = Date.now() + 6500;
       while (Date.now() < deadline) {
         await new Promise(r => setTimeout(r, 220));
         const d = document.querySelector('[role="dialog"], [aria-modal="true"]');
@@ -840,9 +1110,55 @@ const PAGE_HELPERS = String.raw`
           document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }));
         }
       }
-      return text;
+      return text && /(?:\d+\s*%|词元|tokens?)/i.test(text) ? text : '';
     },
-    closeSettings() { return closeSettingsDialog(); }
+    closeSettings() { return closeSettingsDialog(); },
+    remoteName() { return extractRemoteName(); },
+    composerAttachmentInfo(sel) { return composerAttachmentInfo(sel); },
+    clearComposerAttachments(sel) { return clearComposerAttachments(sel); },
+    triggerFileChange() {
+      const el = document.querySelector('input[type="file"]');
+      if (el) el.dispatchEvent(new Event('change', { bubbles: true }));
+      return !!el;
+    },
+    navigateToConnections() {
+      const el = document.querySelector('[data-testid="hatch-nav-system-item-636f6e6e656374696f6e73"]')
+        || qsa('a, button, [role="button"]').find(n => {
+          if (!visible(n)) return false;
+          const r = n.getBoundingClientRect();
+          if (r.left > 240) return false;
+          const lbl = ((n.getAttribute('aria-label') || '') + ' ' + textOf(n)).trim();
+          return /(?:Muse\s*互联功能|Connections)/i.test(lbl) || /\/connections(?:\/|$|\?)/i.test(n.getAttribute('href') || '');
+        });
+      if (!el) return false;
+      dispatchClick(el);
+      return true;
+    },
+    navigateToMainChat() {
+      const el = document.querySelector('[data-testid="hatch-nav-system-item-63686174"]')
+        || qsa('a[href="/"]').find(n => visible(n) && n.getBoundingClientRect().left <= 240)
+        || qsa('a, button, [role="button"]').find(n => {
+          if (!visible(n)) return false;
+          const r = n.getBoundingClientRect();
+          if (r.left > 240) return false;
+          const lbl = ((n.getAttribute('aria-label') || '') + ' ' + textOf(n)).trim();
+          return /^(?:聊天|主聊天|Chat)$/i.test(lbl);
+        });
+      if (!el) return false;
+      dispatchClick(el);
+      return true;
+    },
+    installInviteHook() { installInviteClipboardHook(); return true; },
+    clickPeerShareLink() {
+      installInviteClipboardHook();
+      window.__museppInviteUrl = '';
+      const btn = document.querySelector('[data-testid="connections-share-link"]')
+        || qsa('button, [role="button"]').find(el => visible(el) && /(?:分享链接以建立连接|Share link to connect)/i.test(textOf(el)));
+      if (!btn) return false;
+      dispatchClick(btn);
+      return true;
+    },
+    readInviteUrl() { return window.__museppInviteUrl || ''; }
   };
 })();
 `;
@@ -979,7 +1295,7 @@ class MuseManager {
       } else if (msg.startsWith('__MUSEPP_USAGE_NET__')) {
         const raw = msg.slice('__MUSEPP_USAGE_NET__'.length);
         const found = extractFromNetworkText(raw);
-        if (found.usageInfo || found.avatarUrl) this._applyProfilePatch(museId, win, found);
+        if (found.usageInfo || found.avatarUrl) this._applyProfilePatch(museId, win, found, false, { source: 'network' });
       }
     });
     win.webContents.on('did-finish-load', () => {
@@ -1026,7 +1342,7 @@ class MuseManager {
                 raw: `ratelimit ${rlRem}/${rlLimit}`,
                 updatedAt: Date.now()
               }
-            });
+            }, false, { source: 'network' });
           }
           if ((/(?:json|graphql|javascript|text\/plain)/i.test(mime) && !/\.js(\?|$)/.test(url))
             || /graphql|trpc|api\/|quota|usage|token|billing|account|profile|settings|entitlement|subscription|plan/i.test(url)) {
@@ -1044,7 +1360,7 @@ class MuseManager {
             const raw = body.base64Encoded ? Buffer.from(body.body, 'base64').toString('utf8') : body.body;
             const found = extractFromNetworkText(raw);
             if (found.usageInfo || found.avatarUrl) {
-              await this._applyProfilePatch(museId, win, found);
+              await this._applyProfilePatch(museId, win, found, false, { source: 'network' });
             }
           } catch {}
         } else if (method === 'Network.loadingFailed') {
@@ -1070,19 +1386,25 @@ class MuseManager {
     }
   }
 
-  async _applyProfilePatch(museId, win, { usageInfo, avatarUrl, avatarDataUrl }, forceAvatar = false) {
+  async _applyProfilePatch(museId, win, { usageInfo, avatarUrl, avatarDataUrl }, forceAvatar = false, { source = 'dom' } = {}) {
     const muse = this.store.getMuse(museId);
     if (!muse) return false;
     const patch = {};
     let changed = false;
 
-    if (usageInfo && usageInfo.text) {
-      const prevText = muse.usageText || '';
-      const prevPct = muse.usageInfo ? muse.usageInfo.percent : null;
-      if (usageInfo.text !== prevText || usageInfo.percent !== prevPct) {
-        patch.usageText = usageInfo.text;
-        patch.usageInfo = usageInfo;
-        changed = true;
+    if (isValidUsageInfo(usageInfo)) {
+      const prevInfo = muse.usageInfo;
+      const prevValid = isValidUsageInfo(prevInfo);
+      const prevFresh = prevValid && (Date.now() - (prevInfo.updatedAt || 0) < 30 * 60 * 1000);
+      const blockDowngrade = source === 'network' && prevFresh && scoreUsageInfo(prevInfo) > scoreUsageInfo(usageInfo);
+      if (!blockDowngrade) {
+        const prevText = muse.usageText || '';
+        const prevPct = prevInfo ? prevInfo.percent : null;
+        if (usageInfo.text !== prevText || usageInfo.percent !== prevPct) {
+          patch.usageText = usageInfo.text;
+          patch.usageInfo = usageInfo;
+          changed = true;
+        }
       }
     }
 
@@ -1167,14 +1489,221 @@ class MuseManager {
     })()`);
   }
 
-  /** 手动拉取网页中最新一条 AI 回复（抢救未同步的历史/中断消息） */
-  async pullLatestReply(museId, anchorText = '') {
-    this.ensureWindow(museId);
+  /** 手动拉取网页中最新一条 AI 回复（含新生成的图片/视频/文件） */
+  async pullLatestReply(museId, anchorText = '', { groupId = '' } = {}) {
+    const win = this.ensureWindow(museId);
     const sel = this._sel(museId);
-    return this._exec(
+    const r = await this._exec(
       museId,
       `window.__musepp.pullLatest(${sel}, ${JSON.stringify(anchorText)})`
     );
+    const mediaRes = await this._materializeMedia(museId, win, (r && r.media) || [], groupId);
+    return {
+      text: (r && r.text) || '',
+      images: mediaRes.images,
+      attachments: mediaRes.attachments,
+      source: (r && r.source) || 'none'
+    };
+  }
+
+  /** 将页面捕获的 data:/http(s) 图片、视频、文件落盘到本群文件目录 */
+  async _materializeMedia(museId, win, rawMedia, groupId = '') {
+    const images = [];
+    const attachments = [];
+    if (!Array.isArray(rawMedia) || !rawMedia.length || win.isDestroyed()) return { images, attachments };
+    const seenHash = new Set();
+    const cacheDir = path.join(this.store.dir, 'media-cache');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const MAX_BYTES = 25 * 1024 * 1024;
+
+    for (const item of rawMedia.slice(0, 6)) {
+      try {
+        let buf = null;
+        let mime = item.kind === 'image' ? 'image/png' : (item.kind === 'video' ? 'video/mp4' : 'application/octet-stream');
+        if (item.dataUrl && item.dataUrl.startsWith('data:')) {
+          const m = item.dataUrl.match(/^data:([^;,]+);base64,(.+)$/s);
+          if (!m) continue;
+          mime = m[1].trim().toLowerCase();
+          buf = Buffer.from(m[2], 'base64');
+        } else if (item.url && /^https?:\/\//i.test(item.url)) {
+          const ses = win.webContents.session;
+          const res = typeof ses.fetch === 'function' ? await ses.fetch(item.url) : await fetch(item.url);
+          if (!res.ok) continue;
+          const ct = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+          if (ct) mime = ct;
+          buf = Buffer.from(await res.arrayBuffer());
+        }
+        if (!buf || !buf.length || buf.length > MAX_BYTES) continue;
+        const hash = crypto.createHash('md5').update(buf).digest('hex');
+        if (seenHash.has(hash)) continue;
+        seenHash.add(hash);
+
+        let saved;
+        if (groupId && this.store.getGroup(groupId)) {
+          saved = this.store.addFileFromBuffer(groupId, item.name || `muse_${item.kind}`, buf, { mime });
+        } else {
+          const ext = mime === 'image/jpeg' ? '.jpg' : (mime === 'image/webp' ? '.webp' : (mime === 'video/mp4' ? '.mp4' : '.png'));
+          const safeName = String(item.name || `muse_${hash.slice(0, 8)}${ext}`).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+          const dest = path.join(cacheDir, hash.slice(0, 10) + '_' + safeName);
+          if (!fs.existsSync(dest)) fs.writeFileSync(dest, buf);
+          saved = {
+            id: 'mc_' + hash.slice(0, 8), name: safeName, path: dest, size: buf.length,
+            url: pathToFileURL(dest).href, mime,
+            isImage: mime.startsWith('image/'), isVideo: mime.startsWith('video/'),
+            addedAt: Date.now()
+          };
+        }
+        if (saved.isImage) images.push(saved);
+        attachments.push(saved);
+      } catch {}
+    }
+    return { images, attachments };
+  }
+
+  /** 通过 CDP DOM.setFileInputFiles 静默把本地文件真正上传到目标 Muse 输入框 */
+  async _attachFilesToComposer(museId, win, attachments) {
+    const paths = (Array.isArray(attachments) ? attachments : [])
+      .map(a => (typeof a === 'string' ? a : (a && a.path)))
+      .filter(p => p && fs.existsSync(p))
+      .slice(0, 6);
+    if (!paths.length) return { uploaded: [], failed: [] };
+
+    const sel = this._sel(museId);
+    const beforeInfo = await this._exec(museId, `window.__musepp.composerAttachmentInfo(${sel})`).catch(() => ({ count: 0, uploading: false }));
+    let ok = false;
+    const dbg = win.webContents.debugger;
+    try {
+      if (!dbg.isAttached()) dbg.attach('1.3');
+      await dbg.sendCommand('DOM.enable');
+      const { root } = await dbg.sendCommand('DOM.getDocument', { depth: -1 });
+      const { nodeId } = await dbg.sendCommand('DOM.querySelector', {
+        nodeId: root.nodeId,
+        selector: 'input[type="file"]'
+      });
+      if (nodeId) {
+        await dbg.sendCommand('DOM.setFileInputFiles', { nodeId, files: paths });
+        await this._exec(museId, `window.__musepp.triggerFileChange()`).catch(() => {});
+        ok = true;
+      }
+    } catch {}
+
+    // 兜底：若找不到 input[type="file"] 且全为图片，尝试剪贴板粘贴
+    if (!ok) {
+      const imgs = paths.filter(p => /\.(png|jpe?g|webp|gif)$/i.test(p));
+      if (imgs.length) {
+        try {
+          const prevText = clipboard.readText();
+          for (const p of imgs) {
+            const ni = nativeImage.createFromPath(p);
+            if (!ni.isEmpty()) {
+              clipboard.writeImage(ni);
+              win.webContents.focus();
+              win.webContents.paste();
+              await sleep(400);
+            }
+          }
+          if (prevText) clipboard.writeText(prevText);
+          ok = true;
+        } catch {}
+      }
+    }
+
+    if (!ok) return { uploaded: [], failed: paths };
+
+    // 等待缩略图/附件预览渲染且上传完成（最多 10 秒）
+    const deadline = Date.now() + 10000;
+    let sawPreview = false;
+    while (Date.now() < deadline) {
+      await sleep(400);
+      if (win.isDestroyed()) break;
+      const info = await this._exec(museId, `window.__musepp.composerAttachmentInfo(${sel})`).catch(() => ({ count: 0, uploading: false }));
+      if (info.count > beforeInfo.count) sawPreview = true;
+      if (sawPreview && !info.uploading) break;
+    }
+    if (!sawPreview) {
+      // 即使预览计数未增，CDP setFileInputFiles 成功也给 800ms 让内部状态稳定
+      await sleep(800);
+    }
+    return { uploaded: paths, failed: [] };
+  }
+
+  /** 原生 Muse 互联：在指定账号中生成官方邀请链接 https://muse.ai/peer/accept#... */
+  async createPeerInviteLink(museId) {
+    const muse = this.store.getMuse(museId);
+    if (!muse) throw new Error('Muse 不存在');
+    const win = this.ensureWindow(museId);
+    const wc = win.webContents;
+    await this._waitPageHydrated(win);
+    const prevUrl = wc.getURL() || muse.url || 'https://muse.ai/';
+    const prevClip = clipboard.readText();
+    try {
+      const onMuse = /^https:\/\/muse\.ai\//i.test(wc.getURL() || '');
+      let navOk = false;
+      if (onMuse) {
+        navOk = await this._exec(museId, `window.__musepp.navigateToConnections()`).catch(() => false);
+      }
+      if (!navOk || !onMuse) {
+        await wc.loadURL('https://muse.ai/connections').catch(err => {
+          if (err && err.code !== 'ERR_ABORTED' && err.errno !== -3) throw err;
+        });
+      }
+      let clicked = false;
+      const waitBtn = Date.now() + 15000;
+      while (Date.now() < waitBtn) {
+        if (wc.isDestroyed()) throw new Error('窗口已关闭');
+        try {
+          clicked = await this._exec(museId, `window.__musepp.clickPeerShareLink()`);
+          if (clicked) break;
+        } catch {}
+        await sleep(450);
+      }
+      if (!clicked) throw new Error('未找到「分享链接以建立连接」按钮，请确认该账号已登录 Muse');
+
+      let inviteUrl = '';
+      const waitUrl = Date.now() + 6000;
+      while (Date.now() < waitUrl) {
+        await sleep(250);
+        const fromHook = await this._exec(museId, `window.__musepp.readInviteUrl()`).catch(() => '');
+        const fromClip = clipboard.readText() || '';
+        const cand = /https:\/\/muse\.ai\/peer\//i.test(fromHook) ? fromHook : (/https:\/\/muse\.ai\/peer\//i.test(fromClip) ? fromClip : '');
+        if (cand) { inviteUrl = cand.trim(); break; }
+      }
+      if (!inviteUrl) throw new Error('未能获取到 Muse 互联邀请链接，请点“互联权限”手动复制');
+      return { ok: true, url: inviteUrl, fromName: muse.name, remoteName: muse.remoteName || '' };
+    } finally {
+      if (!win.isDestroyed()) {
+        // 尽量通过 SPA 切回主聊天页，避免触发导航中断
+        const backOk = await this._exec(museId, `window.__musepp.navigateToMainChat()`).catch(() => false);
+        if (!backOk) {
+          const backUrl = /^https:\/\/muse\.ai\/(?:connections|peer)/i.test(prevUrl) ? 'https://muse.ai/' : prevUrl;
+          wc.loadURL(backUrl).catch(() => {});
+        }
+      }
+      if (prevClip && !/https:\/\/muse\.ai\/peer\//i.test(prevClip)) {
+        try { clipboard.writeText(prevClip); } catch {}
+      }
+    }
+  }
+
+  /** 在目标账号的独立隔离窗口打开邀请链接，供用户确认建立原生互联 */
+  openPeerInviteInMuse(targetMuseId, inviteUrl) {
+    if (!inviteUrl || !/^https:\/\/muse\.ai\/peer\//i.test(inviteUrl)) {
+      throw new Error('无效的 Muse 互联链接');
+    }
+    const win = this.ensureWindow(targetMuseId);
+    win.loadURL(inviteUrl).catch(() => {});
+    win.show();
+    win.focus();
+    return true;
+  }
+
+  /** 打开指定账号的「Muse 互联功能」页面查看连接与权限 */
+  openPeerNetworkPage(museId) {
+    const win = this.ensureWindow(museId);
+    win.loadURL('https://muse.ai/connections').catch(() => {});
+    win.show();
+    win.focus();
+    return true;
   }
 
   async syncProfile(museId, { forceAvatar = false, allowUiProbe = false } = {}) {
@@ -1218,8 +1747,11 @@ class MuseManager {
       const sel = this._sel(museId);
       const result = await this._exec(museId, `(() => {
         const s = ${sel};
-        return { usage: window.__musepp.usage(s), usageNet: window.__musepp.usageNet(), avatar: window.__musepp.avatar(s) };
+        return { usage: window.__musepp.usage(s), usageNet: window.__musepp.usageNet(), avatar: window.__musepp.avatar(s), remoteName: window.__musepp.remoteName() };
       })()`);
+      if (result && result.remoteName && result.remoteName !== muse.remoteName) {
+        this.store.updateMuse(museId, { remoteName: result.remoteName });
+      }
       let usageInfo = result && result.usage ? parseUsageText(result.usage) : null;
       let netAvatarUrl = '';
       if (!usageInfo || usageInfo.percent === null) {
@@ -1279,14 +1811,14 @@ class MuseManager {
 
   isBusy(museId) { return this.busy.has(museId); }
 
-  ask(museId, text, { onProgress } = {}) {
+  ask(museId, text, { onProgress, attachments = [], groupId = '' } = {}) {
     const prev = this.queues.get(museId) || Promise.resolve();
-    const job = prev.catch(() => {}).then(() => this._ask(museId, text, onProgress));
+    const job = prev.catch(() => {}).then(() => this._ask(museId, text, { onProgress, attachments, groupId }));
     this.queues.set(museId, job);
     return job;
   }
 
-  async _ask(museId, text, onProgress) {
+  async _ask(museId, text, { onProgress, attachments = [], groupId = '' } = {}) {
     const settings = this.store.data.settings;
     const sel = this._sel(museId);
     this.busy.add(museId);
@@ -1308,9 +1840,15 @@ class MuseManager {
       }
       if (!focus || !focus.ok) throw new Error((focus && focus.error) || '未找到输入框，请在 Muse 设置中拾取“输入框”选择器');
 
-      // 发送前记录快照与聊天列基线文本
+      // 发送前记录快照与聊天列基线文本+媒体
       const before = await this._exec(museId, `window.__musepp.snapshot(${sel}, '')`);
       await this._exec(museId, `window.__musepp.captureBaseline(${sel})`);
+
+      // 若本条消息携带附件，先真正上传到目标 Muse 输入框
+      let uploadRes = { uploaded: [], failed: [] };
+      if (Array.isArray(attachments) && attachments.length) {
+        uploadRes = await this._attachFilesToComposer(museId, win, attachments);
+      }
 
       wc.focus();
       await wc.insertText(text);
@@ -1326,36 +1864,51 @@ class MuseManager {
         wc.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
       }
 
-      // 轮询等待：出现新回复（跳过思考态/回显），且内容稳定、不再生成
-      const deadline = Date.now() + settings.replyTimeoutSec * 1000;
+      // 轮询等待：出现新回复（跳过思考态/回显），兼容异步生图/生视频过渡态
+      const timeoutMs = settings.replyTimeoutSec * 1000;
+      const deadline = Date.now() + timeoutMs;
+      const interimGraceMs = Math.min(45000, Math.floor(timeoutMs / 2));
       const sentHead = text.trim().slice(0, 60);
       const sentJson = JSON.stringify(text);
       let lastText = '';
+      let lastMediaCount = 0;
+      let lastMediaRaw = [];
       let stableSince = 0;
       let started = false;
+      let firstContentAt = 0;
       while (Date.now() < deadline) {
         await sleep(800);
         if (wc.isDestroyed()) throw new Error('Muse 窗口已关闭');
         let snap;
         try { snap = await this._exec(museId, `window.__musepp.snapshot(${sel}, ${sentJson})`); } catch { continue; }
-        if (!snap || !snap.lastText || snap.thinking) continue;
-        const isEcho = sentHead && snap.lastText.startsWith(sentHead);
+        const curMedia = Array.isArray(snap && snap.media) ? snap.media : [];
+        if (!snap || (!snap.lastText && !curMedia.length) || snap.thinking) continue;
+        const isEcho = sentHead && snap.lastText && snap.lastText.startsWith(sentHead) && !curMedia.length;
         if (isEcho) continue;
         const isNew = snap.source === 'anchor' || snap.source === 'diff'
+          || curMedia.length > 0
           || snap.count > before.count
           || snap.lastText !== before.lastText;
         if (!isNew) continue;
+        if (!started) firstContentAt = Date.now();
         started = true;
-        if (snap.lastText !== lastText) {
-          lastText = snap.lastText;
+        if (snap.lastText !== lastText || curMedia.length !== lastMediaCount) {
+          lastText = snap.lastText || lastText;
+          lastMediaCount = curMedia.length;
+          lastMediaRaw = curMedia;
           stableSince = Date.now();
           onProgress && onProgress(lastText);
         } else if (!snap.generating && Date.now() - stableSince >= settings.stableMs) {
+          // 过渡态文案（如“生成中，好了发群里”）且尚未产出媒体时继续宽限等待
+          if (snap.interim && !curMedia.length && Date.now() - firstContentAt < interimGraceMs) {
+            continue;
+          }
           break;
         }
       }
       if (!started) throw new Error('等待回复超时：未检测到新回复，可点击“拉取最新回复”或在设置中拾取“AI 回复”选择器');
 
+      const mediaRes = await this._materializeMedia(museId, win, lastMediaRaw, groupId);
       const muse = this.store.getMuse(museId);
       this.store.updateMuse(museId, { stats: {
         sentChars: (muse.stats?.sentChars || 0) + text.length,
@@ -1363,7 +1916,14 @@ class MuseManager {
         tasks: (muse.stats?.tasks || 0) + 1 } });
       this.emit('muse:updated', { ...this.store.getMuse(museId), loaded: this.isLoaded(museId) });
       this.syncProfile(museId);
-      return { text: lastText, timeout: Date.now() >= deadline };
+      return {
+        text: lastText,
+        images: mediaRes.images,
+        attachments: mediaRes.attachments,
+        uploadedFiles: uploadRes.uploaded.map(p => path.basename(p)),
+        failedFiles: uploadRes.failed.map(p => path.basename(p)),
+        timeout: Date.now() >= deadline
+      };
     } finally {
       try { await this._exec(museId, `window.__musepp && window.__musepp.clearBaseline && window.__musepp.clearBaseline()`); } catch {}
       this.busy.delete(museId);

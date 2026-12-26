@@ -6,6 +6,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.file.Files
@@ -56,6 +57,23 @@ class CoreLogicTest {
         assertEquals(0.0, ndInfo.getDouble("percent"), 0.01)
         assertEquals("12月28日", ndInfo.getString("resetText"))
         assertEquals("额外 0% · 余 309 亿个词元", ndInfo.getString("text"))
+
+        // 回归：超范围/超长数字百分比与非额度比率不得产出错误百分比
+        val badNetOnly = MuseProfile.extractFromNetworkJson(
+            JSONObject("""{"data":{"quota":{"usage_percent":1798304449221,"aspect_ratio":16,"used_ratio":999999}}}""")
+        ).first
+        assertNull(badNetOnly)
+
+        val badNetPartial = MuseProfile.extractFromNetworkJson(
+            JSONObject("""{"data":{"quota":{"used_percent":1000000,"remaining_tokens":30900000000}}}""")
+        ).first
+        assertNotNull(badNetPartial)
+        assertTrue(badNetPartial!!.isNull("percent"))
+        assertFalse(badNetPartial.getString("text").contains("%"))
+        assertTrue(badNetPartial.getString("text").contains("余 309 亿个词元"))
+
+        assertFalse(MuseProfile.isValidUsageInfo(MuseProfile.parseUsageText("已使用 123456789%")))
+        assertFalse(MuseProfile.isValidUsageInfo(MuseProfile.parseUsageText("通用 Meta 账户 密码、安全、个人详情 使用情况 语言 外观 模式 主题颜色")))
     }
 
     @Test

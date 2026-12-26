@@ -122,7 +122,7 @@ class MuseWebManager(
                         MuseProfile.parseUsageText(raw)
                     }
                     if (usageInfo != null && usageInfo.optString("text").isNotEmpty()) {
-                        applyUsagePatch(museId, usageInfo)
+                        applyUsagePatch(museId, usageInfo, if (kind == "net") "network" else "dom")
                     }
                 } catch (_: Exception) {}
             }
@@ -308,12 +308,20 @@ class MuseWebManager(
         return try { JSONObject(raw) } catch (_: Exception) { JSONObject().put("text", "").put("source", "none") }
     }
 
-    private fun applyUsagePatch(museId: String, usageInfo: JSONObject) {
+    private fun applyUsagePatch(museId: String, usageInfo: JSONObject, source: String = "dom") {
         val muse = store.getMuse(museId) ?: return
+        if (!MuseProfile.isValidUsageInfo(usageInfo)) return
         val newText = usageInfo.optString("text")
         if (newText.isEmpty()) return
+        val prevInfo = muse.optJSONObject("usageInfo")
+        val prevValid = MuseProfile.isValidUsageInfo(prevInfo)
+        val prevUpdatedAt = prevInfo?.optLong("updatedAt", 0L) ?: 0L
+        val prevFresh = prevValid && (System.currentTimeMillis() - prevUpdatedAt < 30L * 60L * 1000L)
+        if (source == "network" && prevFresh && MuseProfile.scoreUsageInfo(prevInfo) > MuseProfile.scoreUsageInfo(usageInfo)) {
+            return
+        }
         val prevText = muse.optString("usageText")
-        val prevPct = muse.optJSONObject("usageInfo")?.opt("percent")
+        val prevPct = prevInfo?.opt("percent")
         val newPct = usageInfo.opt("percent")
         if (newText != prevText || newPct != prevPct) {
             val patch = JSONObject()
@@ -404,7 +412,7 @@ class MuseWebManager(
         if (!alreadyOpen) {
             try { evalJs(museId, "window.__musepp.closeSettings()") } catch (_: Exception) {}
         }
-        return text
+        return if (text.isNotEmpty() && Regex("""(?:\d+\s*%|词元|tokens?)""", RegexOption.IGNORE_CASE).containsMatchIn(text)) text else ""
     }
 
     suspend fun syncProfile(museId: String, forceAvatar: Boolean = false, allowUiProbe: Boolean = false): JSONObject {
@@ -746,7 +754,7 @@ class MuseWebManager(
     if (sel) return qsa(sel).some(visible);
     return STOP_CANDIDATES.some(c => qsa(c).some(visible)) || qsa('button').some(b => visible(b) && /^(停止|停止生成|Stop|Stop generating)$/i.test(textOf(b)));
   }
-  const USAGE_RE = /(?:额外的使用额度|额外使用额度|周限额重置时间|使用情况|额外\s*\d|已使用\s*\d|已用\s*\d|剩余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:muse\s+)?(?:词元|token)|余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:muse\s+)?(?:词元|token)|weekly\s+limit|extra\s+usage|tokens?\s+remaining|\d+\s*%\s*(?:used|left|remaining)|[\d.,]+\s*[bmk]?\s*(?:muse\s+)?tokens?\s*(?:left|remaining|used))/i;
+  const USAGE_RE = /(?:额外的使用额度|额外使用额度|周限额重置时间|额外\s*\d|已使用\s*\d|已用\s*\d|剩余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:muse\s+)?(?:词元|token)|余\s*[\d.,]+\s*(?:亿|万)?\s*(?:个)?(?:muse\s+)?(?:词元|token)|weekly\s+limit|extra\s+usage|tokens?\s+remaining|\d+\s*%\s*(?:used|left|remaining)|[\d.,]+\s*[bmk]?\s*(?:muse\s+)?tokens?\s*(?:left|remaining|used))/i;
   const USAGE_NET_KW_RE = /(?:quota|allowance|entitlement|weekly_limit|extra_usage|overage|used_percent|percent_used|remaining_tokens|token_usage|usage_limit|reset_time|reset_at|周限额|额外的使用额度|词元)/i;
   const USAGE_API_RE = /(?:graphql|trpc|\/api\/|quota|usage|token|billing|account|profile|settings|entitlement|subscription|plan)/i;
   const USAGE_API_SKIP_RE = /(?:\/api\/falco|marketing\/.*pixel|\/og-metadata)/i;

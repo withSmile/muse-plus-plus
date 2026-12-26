@@ -12,6 +12,7 @@ const state = {
   lastMessages: {},
   activeGroupId: null,
   messages: [],
+  pendingAttachments: [],
   filter: 'all',
   sideKeyword: '',
   msgKeyword: '',
@@ -102,6 +103,8 @@ async function loadState() {
 async function openGroup(id) {
   state.activeGroupId = id;
   state.unread[id] = 0;
+  state.pendingAttachments = [];
+  renderPendingAttachments();
   state.msgKeyword = '';
   $('#msgSearch').value = '';
   $('#msgSearchBox').classList.add('hidden');
@@ -291,11 +294,31 @@ function updateStopBtn() {
   $('#btnStop').classList.toggle('hidden', !running);
 }
 
+function renderAttachmentsBlock(m) {
+  const imgs = Array.isArray(m.images) ? m.images.filter(x => x && (x.url || x.path)) : [];
+  const atts = Array.isArray(m.attachments) ? m.attachments.filter(x => x && x.path && !x.isImage) : [];
+  const imgsHtml = imgs.length ? `<div class="msg-images">${imgs.map(img => `
+    <div class="msg-img-card">
+      <img src="${esc(img.url || '')}" alt="${esc(img.name || '图片')}" data-open-img="${esc(img.path || '')}" />
+      <div class="msg-img-actions">
+        <button data-open-img="${esc(img.path || '')}">打开原图</button>
+        <button data-save-img="${esc(img.path || '')}">存到群文件</button>
+      </div>
+    </div>`).join('')}</div>` : '';
+  const attsHtml = atts.length ? `<div class="msg-attachments">${atts.map(f => `
+    <div class="msg-att-card" data-open-file="${esc(f.path || '')}" title="点击打开文件：${esc(f.name || '')}">
+      ${FILE_SVG}<span class="msg-att-name">${esc(f.name || '附件')}</span>
+    </div>`).join('')}</div>` : '';
+  return { imgsHtml, attsHtml, hasMedia: imgs.length > 0 || atts.length > 0 };
+}
+
 function msgHtml(m) {
   if (m.senderType === 'system') return `<div class="msg system" data-id="${m.id}"><div class="sys">${esc(m.text)}</div></div>`;
   if (m.senderType === 'user') {
+    const { imgsHtml, attsHtml, hasMedia } = renderAttachmentsBlock(m);
+    const bubble = m.text || !hasMedia ? `<div class="bubble">${highlight(m.text)}</div>` : '';
     return `<div class="msg self" data-id="${m.id}">
-      <div class="msg-main"><div class="bubble">${highlight(m.text)}</div></div>
+      <div class="msg-main">${bubble}${imgsHtml}${attsHtml}</div>
       <div class="avatar sm user"><svg viewBox="0 0 24 24" class="ic" style="width:26px;height:26px"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4.5-6 8-6s7 2 8 6"/></svg></div>
     </div>`;
   }
@@ -303,19 +326,11 @@ function msgHtml(m) {
   const muse = isCmd ? null : museById(m.senderId);
   const av = isCmd ? `<div class="avatar sm cmd">${CMD_SVG}</div>` : avatarHtml(muse || { name: m.senderName }, 'sm');
   const tag = isCmd ? esc(state.settings.commander.tag || 'Dot') : 'Muse';
+  const { imgsHtml, attsHtml, hasMedia } = renderAttachmentsBlock(m);
   let body;
-  const imgs = Array.isArray(m.images) ? m.images.filter(x => x && (x.url || x.path)) : [];
-  const imgsHtml = imgs.length ? `<div class="msg-images">${imgs.map(img => `
-    <div class="msg-img-card">
-      <img src="${esc(img.url || '')}" alt="${esc(img.name || '生成图片')}" data-open-img="${esc(img.path || '')}" />
-      <div class="msg-img-actions">
-        <button data-open-img="${esc(img.path || '')}">打开原图</button>
-        <button data-save-img="${esc(img.path || '')}">存到群文件</button>
-      </div>
-    </div>`).join('')}</div>` : '';
   if (m.status === 'pending') body = `<div class="bubble"><span class="typing"><i></i><i></i><i></i></span></div>`;
-  else if (!m.text && imgs.length) body = imgsHtml;
-  else body = `<div class="bubble ${m.status === 'streaming' ? 'streaming' : ''} ${m.status === 'error' ? 'error' : ''} ${m.status === 'timeout' ? 'timeout' : ''}">${highlight(m.text)}</div>${imgsHtml}`;
+  else if (!m.text && hasMedia) body = imgsHtml + attsHtml;
+  else body = `<div class="bubble ${m.status === 'streaming' ? 'streaming' : ''} ${m.status === 'error' ? 'error' : ''} ${m.status === 'timeout' ? 'timeout' : ''}">${highlight(m.text)}</div>${imgsHtml}${attsHtml}`;
   const actions = m.status === 'pending' || m.status === 'streaming' ? '' : `
     <div class="msg-actions">
       <button data-copy="${m.id}">复制</button>
@@ -361,6 +376,8 @@ function upsertMessage(m) {
 $('#messages').addEventListener('click', async e => {
   const openImg = e.target.closest('[data-open-img]');
   if (openImg && openImg.dataset.openImg) return call('chat:open-image', openImg.dataset.openImg);
+  const openFile = e.target.closest('[data-open-file]');
+  if (openFile && openFile.dataset.openFile) return call('chat:open-file', openFile.dataset.openFile);
   const saveImg = e.target.closest('[data-save-img]');
   if (saveImg && saveImg.dataset.saveImg) {
     const g = activeGroup();
@@ -472,12 +489,95 @@ input.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
 });
 
+function renderPendingAttachments() {
+  const box = $('#composerAttachments');
+  if (!box) return;
+  const list = state.pendingAttachments || [];
+  box.classList.toggle('hidden', !list.length);
+  box.innerHTML = list.map((a, i) => `
+    <div class="att-chip" title="${esc(a.name)}">
+      ${a.isImage && a.url ? `<img src="${esc(a.url)}" alt="" />` : `<span class="att-chip-ic">${FILE_SVG}</span>`}
+      <span class="att-chip-name">${esc(a.name)}</span>
+      <button class="att-chip-del" type="button" data-rm-att="${i}" aria-label="移除">×</button>
+    </div>`).join('');
+}
+
+function addPendingAttachments(items = []) {
+  const existing = new Set(state.pendingAttachments.map(a => a.path));
+  for (const a of items) {
+    if (!a || !a.path || existing.has(a.path)) continue;
+    if (state.pendingAttachments.length >= 6) {
+      toast('单条消息最多附带 6 个文件', 'error');
+      break;
+    }
+    existing.add(a.path);
+    state.pendingAttachments.push(a);
+  }
+  renderPendingAttachments();
+}
+
+$('#composerAttachments').addEventListener('click', e => {
+  const b = e.target.closest('[data-rm-att]');
+  if (!b) return;
+  state.pendingAttachments.splice(Number(b.dataset.rmAtt), 1);
+  renderPendingAttachments();
+});
+
+$('#btnAttach').addEventListener('click', async () => {
+  const g = activeGroup();
+  if (!g) return;
+  const added = await call('chat:pick-attachments', g.id);
+  if (added && added.length) addPendingAttachments(added);
+});
+
+input.addEventListener('paste', async e => {
+  const g = activeGroup();
+  if (!g || !e.clipboardData) return;
+  const items = [...(e.clipboardData.items || [])].filter(it => it.type && it.type.startsWith('image/'));
+  if (!items.length) return;
+  for (const it of items) {
+    const file = it.getAsFile();
+    if (!file) continue;
+    const dataUrl = await new Promise(resolve => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(fr.result);
+      fr.onerror = () => resolve('');
+      fr.readAsDataURL(file);
+    });
+    if (dataUrl) {
+      const saved = await call('chat:save-pasted-image', g.id, { dataUrl, name: file.name || `截图_${Date.now()}.png` });
+      if (saved) addPendingAttachments([saved]);
+    }
+  }
+  toast('已添加粘贴图片', 'ok');
+});
+
+const composerEl = $('#composer');
+if (composerEl) {
+  composerEl.addEventListener('dragover', e => { e.preventDefault(); composerEl.classList.add('drag-over'); });
+  composerEl.addEventListener('dragleave', () => composerEl.classList.remove('drag-over'));
+  composerEl.addEventListener('drop', async e => {
+    e.preventDefault();
+    composerEl.classList.remove('drag-over');
+    const g = activeGroup();
+    if (!g) return;
+    const paths = [...(e.dataTransfer?.files || [])].map(f => api.pathForFile(f)).filter(Boolean);
+    if (paths.length) {
+      const added = await call('file:add', g.id, paths);
+      if (added && added.length) addPendingAttachments(added);
+    }
+  });
+}
+
 async function send() {
   const text = input.value.trim();
   const g = activeGroup();
-  if (!text || !g) return;
+  const atts = [...(state.pendingAttachments || [])];
+  if ((!text && !atts.length) || !g) return;
   input.value = ''; autosize(); closeMention();
-  await call('group:send', g.id, text);
+  state.pendingAttachments = [];
+  renderPendingAttachments();
+  await call('group:send', g.id, text, atts);
 }
 $('#btnSend').addEventListener('click', send);
 $('#btnStop').addEventListener('click', () => { const g = activeGroup(); if (g) call('group:stop', g.id); });
@@ -832,6 +932,100 @@ const FILE_SVG = `<svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d
 const BOOK_SVG = `<svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>`;
 const INFO_SVG = `<svg viewBox="0 0 24 24" class="ic" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>`;
 
+// ---------------- Muse 原生互联向导 ----------------
+$('#btnPeers').addEventListener('click', () => openPeersModal());
+
+function isPairLinked(group, a, b) {
+  const links = Array.isArray(group?.peerLinks) ? group.peerLinks : [];
+  return links.some(l => l && ((l.fromId === a && l.toId === b) || (l.fromId === b && l.toId === a)));
+}
+
+function openPeersModal(hubId) {
+  const g = activeGroup();
+  if (!g) return;
+  const members = g.memberIds.map(id => museById(id)).filter(Boolean);
+  if (!members.length) return toast('群里还没有 Muse 成员', 'error');
+  const activeHub = members.find(m => m.id === hubId) || members[0];
+  const others = members.filter(m => m.id !== activeHub.id);
+  openModal(`
+    <h3>Muse 互联向导 · ${esc(g.name)}</h3>
+    <div class="hint" style="margin-top:-8px;margin-bottom:14px">
+      选定中心账号后，点击“发起互联”会自动从中心账号生成官方邀请链接，并打开目标账号窗口供你一键确认。
+      建立原生互联后，群聊提示词会自动告知成员彼此的 Muse 名称与互联状态。
+    </div>
+    <div class="field">
+      <label>中心账号（星型拓扑，其他成员连接到此账号）</label>
+      <select id="peerHub">
+        ${members.map(m => `<option value="${m.id}" ${m.id === activeHub.id ? 'selected' : ''}>${esc(m.name)}${m.remoteName && m.remoteName !== m.name ? `（Muse名：${esc(m.remoteName)}）` : ''}</option>`).join('')}
+      </select>
+    </div>
+    <div class="peer-list">
+      ${others.length ? others.map(m => {
+        const linked = isPairLinked(g, activeHub.id, m.id);
+        return `<div class="peer-row">
+          ${avatarHtml(m, 'sm')}
+          <div class="grow">
+            <div class="peer-title">
+              <span>${esc(m.name)}</span>
+              <span class="tag ${linked ? 'green' : 'outline'}">${linked ? '已互联' : '未标记'}</span>
+            </div>
+            <div class="peer-sub">${m.remoteName && m.remoteName !== m.name ? `Muse 名称：${esc(m.remoteName)} · ` : ''}与 ${esc(activeHub.name)} ${linked ? '已标记建立原生连接' : '尚未建立原生连接'}</div>
+          </div>
+          <div class="peer-ops">
+            <button class="btn primary sm" data-peer-go="${m.id}">发起互联</button>
+            <button class="btn sm" data-peer-mark="${m.id}">${linked ? '取消标记' : '标为已互联'}</button>
+            <button class="btn sm" data-peer-perm="${m.id}">互联权限</button>
+          </div>
+        </div>`;
+      }).join('') : '<div class="hint">群里只有 1 个成员，无需建立互联。</div>'}
+    </div>
+    <div class="test-out hidden" id="peerOut"></div>
+    <div class="modal-foot">
+      <div class="left"><button class="btn sm" id="hubPerm">打开 ${esc(activeHub.name)} 互联页</button></div>
+      <button class="btn" id="closePeer">关闭</button>
+    </div>
+  `, root => {
+    const out = root.querySelector('#peerOut');
+    const show = t => { out.classList.remove('hidden'); out.textContent = t; };
+    root.querySelector('#closePeer').onclick = closeModal;
+    root.querySelector('#hubPerm').onclick = () => call('muse:peer-open-network', activeHub.id);
+    root.querySelector('#peerHub').addEventListener('change', e => openPeersModal(e.target.value));
+    root.querySelectorAll('[data-peer-perm]').forEach(b => b.onclick = () => call('muse:peer-open-network', b.dataset.peerPerm));
+    root.querySelectorAll('[data-peer-mark]').forEach(b => b.onclick = async () => {
+      const targetId = b.dataset.peerMark;
+      const prev = Array.isArray(g.peerLinks) ? [...g.peerLinks] : [];
+      const exists = isPairLinked(g, activeHub.id, targetId);
+      const next = exists
+        ? prev.filter(l => !((l.fromId === activeHub.id && l.toId === targetId) || (l.fromId === targetId && l.toId === activeHub.id)))
+        : [...prev, { fromId: activeHub.id, toId: targetId, updatedAt: Date.now() }];
+      g.peerLinks = next;
+      await call('group:set-peer-links', g.id, next);
+      openPeersModal(activeHub.id);
+    });
+    root.querySelectorAll('[data-peer-go]').forEach(b => b.onclick = async () => {
+      const targetId = b.dataset.peerGo;
+      const target = museById(targetId);
+      b.disabled = true;
+      const oldTxt = b.textContent;
+      b.textContent = '生成中…';
+      show(`正在从「${activeHub.name}」生成官方 Muse 互联邀请链接…`);
+      try {
+        const res = await call('muse:peer-create-invite', activeHub.id);
+        if (res && res.url) {
+          try { navigator.clipboard.writeText(res.url); } catch {}
+          await call('muse:peer-open-invite', targetId, res.url);
+          show(`✅ 已为「${activeHub.name} → ${target ? target.name : targetId}」打开邀请页（链接已备份到剪贴板）。\n请在弹出的窗口中点击确认，完成后回来点“标为已互联”。`);
+        }
+      } catch (e) {
+        show('❌ ' + (e.message || e));
+      } finally {
+        b.disabled = false;
+        b.textContent = oldTxt;
+      }
+    });
+  });
+}
+
 // ---------------- 群文件 ----------------
 $('#btnFiles').addEventListener('click', () => openFilesDrawer());
 
@@ -870,6 +1064,7 @@ async function openFilesDrawer() {
           </div>
         </div>
         <div class="list-item-ops">
+          <button class="btn sm" data-ref="${f.id}" title="附带到当前输入框发送">引用发送</button>
           <button class="btn sm" data-open="${f.id}">打开位置</button>
           <button class="btn sm danger" data-del="${f.id}">删除</button>
         </div>
@@ -898,6 +1093,15 @@ async function openFilesDrawer() {
       e.preventDefault(); drop.classList.remove('over');
       const paths = [...e.dataTransfer.files].map(f => api.pathForFile(f)).filter(Boolean);
       if (paths.length) { await call('file:add', g.id, paths); openFilesDrawer(); }
+    });
+    root.querySelectorAll('[data-ref]').forEach(b => b.onclick = () => {
+      const f = files.find(x => x.id === b.dataset.ref);
+      if (f) {
+        addPendingAttachments([f]);
+        closeDrawer();
+        input.focus();
+        toast(`已添加附件：${f.name}`, 'ok');
+      }
     });
     root.querySelectorAll('[data-open]').forEach(b => b.onclick = () => call('file:open', g.id, b.dataset.open));
     root.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {

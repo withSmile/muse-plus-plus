@@ -11,9 +11,31 @@ function normSpace(s) {
   return String(s || '').replace(/[\u00a0\u200b\u200c\u200d]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+function isValidPercent(n) {
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 100;
+}
+
 function fmtPctNum(n) {
-  if (typeof n !== 'number' || !Number.isFinite(n)) return '';
+  if (!isValidPercent(n)) return '';
   return Math.abs(n - Math.round(n)) < 0.05 ? String(Math.round(n)) : n.toFixed(1).replace(/\.0$/, '');
+}
+
+/** 校验额度对象是否合法：拒绝缺失指标或包含超范围（>100% / 超长数字%）的百分比 */
+function isValidUsageInfo(info) {
+  if (!info || typeof info !== 'object') return false;
+  const text = normSpace(info.text);
+  if (!text) return false;
+  const hasPct = info.percent !== null && info.percent !== undefined;
+  if (hasPct && !isValidPercent(info.percent)) return false;
+  for (const m of text.matchAll(/(\d+(?:\.\d+)?)\s*%/g)) {
+    const rawNum = m[1];
+    const intPart = rawNum.split('.')[0];
+    const val = Number(rawNum);
+    if (intPart.length > 3 || !Number.isFinite(val) || val < 0 || val > 100) return false;
+  }
+  return (hasPct && isValidPercent(info.percent))
+    || !!info.resetText
+    || /(?:\d{1,3}(?:\.\d+)?\s*%|词元|tokens?)/i.test(text);
 }
 
 /** 格式化词元数量，如 970000000 -> "9.7 亿个词元" */
@@ -83,21 +105,47 @@ function parseScaledNumber(numStr, unitStr) {
 }
 
 function extractPercentFromText(s) {
+  const validPct = raw => {
+    if (raw === undefined || raw === null || raw === '') return null;
+    const v = Number(raw);
+    return Number.isFinite(v) && v >= 0 && v <= 100 ? v : null;
+  };
   const zhExtra = s.match(/额外(?:的?(?:使用)?额度)?\s*(\d{1,3}(?:\.\d+)?)\s*%/);
   const zhUsed = s.match(/(?:已使用|已用|使用|消耗)\s*(\d{1,3}(?:\.\d+)?)\s*%/);
   const zhRemainPct = s.match(/(?:剩余|余)\s*(\d{1,3}(?:\.\d+)?)\s*%/);
-  const enExtra = s.match(/(?:extra|additional|bonus)\s*(?:usage\s*)?(\d{1,3}(?:\.\d+)?)\s*%|(\d{1,3}(?:\.\d+)?)\s*%\s*(?:extra|additional|bonus)/i);
-  const enUsed = s.match(/(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used|consumed|spent)/i);
-  const enLeft = s.match(/(\d{1,3}(?:\.\d+)?)\s*%\s*(?:left|remaining)/i);
-  const anyPct = s.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
+  const enExtra = s.match(/(?:extra|additional|bonus)\s*(?:usage\s*)?(\d{1,3}(?:\.\d+)?)\s*%|(?:^|[^\d.])(\d{1,3}(?:\.\d+)?)\s*%\s*(?:extra|additional|bonus)/i);
+  const enUsed = s.match(/(?:^|[^\d.])(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used|consumed|spent)/i);
+  const enLeft = s.match(/(?:^|[^\d.])(\d{1,3}(?:\.\d+)?)\s*%\s*(?:left|remaining)/i);
+  const anyPct = s.match(/(?:^|[^\d.])(\d{1,3}(?:\.\d+)?)\s*%/);
 
-  if (zhExtra) return { percent: Math.min(100, Number(zhExtra[1])), extra: true };
-  if (enExtra) return { percent: Math.min(100, Number(enExtra[1] || enExtra[2])), extra: true };
-  if (zhUsed) return { percent: Math.min(100, Number(zhUsed[1])), extra: false };
-  if (enUsed) return { percent: Math.min(100, Number(enUsed[1])), extra: false };
-  if (zhRemainPct) return { percent: Math.max(0, Math.min(100, Math.round((100 - Number(zhRemainPct[1])) * 10) / 10)), extra: false };
-  if (enLeft) return { percent: Math.max(0, Math.min(100, Math.round((100 - Number(enLeft[1])) * 10) / 10)), extra: false };
-  if (anyPct) return { percent: Math.min(100, Number(anyPct[1])), extra: false };
+  if (zhExtra) {
+    const v = validPct(zhExtra[1]);
+    if (v !== null) return { percent: v, extra: true };
+  }
+  if (enExtra) {
+    const v = validPct(enExtra[1] || enExtra[2]);
+    if (v !== null) return { percent: v, extra: true };
+  }
+  if (zhUsed) {
+    const v = validPct(zhUsed[1]);
+    if (v !== null) return { percent: v, extra: false };
+  }
+  if (enUsed) {
+    const v = validPct(enUsed[1]);
+    if (v !== null) return { percent: v, extra: false };
+  }
+  if (zhRemainPct) {
+    const v = validPct(zhRemainPct[1]);
+    if (v !== null) return { percent: Math.round((100 - v) * 10) / 10, extra: false };
+  }
+  if (enLeft) {
+    const v = validPct(enLeft[1]);
+    if (v !== null) return { percent: Math.round((100 - v) * 10) / 10, extra: false };
+  }
+  if (anyPct) {
+    const v = validPct(anyPct[1]);
+    if (v !== null) return { percent: v, extra: false };
+  }
   return { percent: null, extra: false };
 }
 
@@ -249,6 +297,7 @@ function numVal(v) {
 const QUOTA_CTX_RE = /(?:token|quota|usage|allowance|credit|billing|plan|tier|subscription|meter|limit|overage|extra_usage|weekly|entitlement|consumption|utilization)/i;
 const QUOTA_METRIC_RE = /(?:used|consumed|spent|remaining|left|available|balance|limit|total|allowance|additional|extra|bonus|percent|pct|ratio|reset|renew|expire|period_end|cycle_end|utilization)/i;
 const RESET_KEY_RE = /(?:reset|renew|expire|period_end|cycle_end|reset_at|reset_time|reset_date)/i;
+const NON_QUOTA_RATIO_RE = /(?:aspect|pixel|width|height|size|frame|video|image|audio|compress|sample|zoom|scale|device|screen|bitrate|fps|id|time|timestamp|ms|sec|epoch|count|index|version)/i;
 
 function scoreUsageInfo(info) {
   if (!info || !info.text) return 0;
@@ -391,19 +440,34 @@ function extractFromNetworkJson(json) {
             } else if (/(?:limit|total|allowance|cap|max)/.test(lk) && !/percent|pct|ratio/.test(lk)) {
               total = n;
             } else if (/(?:percent|pct|ratio|utilization)/.test(lk)) {
-              if (/(?:additional|extra|bonus|overage)/.test(lk)) extra = true;
-              percent = (n > 0 && n <= 1 && /ratio|utilization/.test(lk))
-                ? Math.round(n * 100)
-                : Math.round(n * 10) / 10;
+              if (NON_QUOTA_RATIO_RE.test(lk)) continue;
+              if (/ratio/.test(lk)) {
+                if (n >= 0 && n <= 1) {
+                  if (/(?:additional|extra|bonus|overage)/.test(lk)) extra = true;
+                  percent = Math.round(n * 1000) / 10;
+                }
+              } else if (/utilization/.test(lk)) {
+                if (n >= 0 && n <= 1) {
+                  if (/(?:additional|extra|bonus|overage)/.test(lk)) extra = true;
+                  percent = Math.round(n * 1000) / 10;
+                } else if (n > 1 && n <= 100) {
+                  if (/(?:additional|extra|bonus|overage)/.test(lk)) extra = true;
+                  percent = Math.round(n * 10) / 10;
+                }
+              } else if (n >= 0 && n <= 100) {
+                if (/(?:additional|extra|bonus|overage)/.test(lk)) extra = true;
+                percent = Math.round(n * 10) / 10;
+              }
             }
           }
         }
 
-        if (percent === null && total && total > 0 && used !== null) {
-          percent = Math.min(100, Math.round((used / total) * 100));
-        } else if (percent === null && total && total > 0 && remaining !== null) {
+        if (percent === null && total && total > 0 && used !== null && used >= 0 && used <= total * 1.05) {
+          percent = Math.max(0, Math.min(100, Math.round((used / total) * 100)));
+        } else if (percent === null && total && total > 0 && remaining !== null && remaining >= 0 && remaining <= total * 1.05) {
           percent = Math.max(0, Math.min(100, Math.round(((total - remaining) / total) * 100)));
         }
+        if (percent !== null && !isValidPercent(percent)) percent = null;
 
         const hasEnough = (percent !== null) || (remaining !== null) || (extraTokens !== null) || (used !== null && total !== null);
         if (hasEnough) {
@@ -486,6 +550,8 @@ function extractFromNetworkText(rawText) {
 module.exports = {
   formatTokenCount,
   formatResetDate,
+  isValidUsageInfo,
+  scoreUsageInfo,
   parseUsageText,
   extractFromNetworkJson,
   extractFromNetworkText

@@ -104,10 +104,44 @@ function registerIpc() {
     if (filePath && fs.existsSync(filePath)) await shell.openPath(filePath);
     return true;
   });
+  h('chat:open-file', async filePath => {
+    if (filePath && fs.existsSync(filePath)) await shell.openPath(filePath);
+    return true;
+  });
+  h('chat:pick-attachments', async groupId => {
+    const r = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: '常用图片/视频/文档', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'mp4', 'webm', 'pdf', 'txt', 'md', 'csv', 'json', 'srt'] },
+        { name: '所有文件', extensions: ['*'] }
+      ]
+    });
+    if (r.canceled || !r.filePaths.length) return [];
+    return r.filePaths.slice(0, 6).map(p => store.addFile(groupId, p));
+  });
+  h('chat:save-pasted-image', (groupId, { dataUrl, name } = {}) => {
+    if (!groupId || !dataUrl) throw new Error('无效的粘贴图片');
+    const m = String(dataUrl).match(/^data:([^;,]+);base64,(.+)$/s);
+    if (!m) throw new Error('无效的图片数据');
+    const mime = m[1].trim().toLowerCase();
+    const buf = Buffer.from(m[2], 'base64');
+    if (buf.length > 25 * 1024 * 1024) throw new Error('图片请小于 25MB');
+    return store.addFileFromBuffer(groupId, name || `paste_${Date.now()}.png`, buf, { mime });
+  });
   h('chat:save-image-to-files', (groupId, filePath) => {
     if (!groupId || !filePath || !fs.existsSync(filePath)) throw new Error('图片文件不存在');
     return store.addFile(groupId, filePath);
   });
+  h('muse:peer-create-invite', async id => {
+    try {
+      return await muses.createPeerInviteLink(id);
+    } catch (err) {
+      return { ok: false, error: (err && err.message) || String(err) };
+    }
+  });
+  h('muse:peer-open-invite', (id, url) => muses.openPeerInviteInMuse(id, url));
+  h('muse:peer-open-network', id => muses.openPeerNetworkPage(id));
+  h('group:set-peer-links', (groupId, links) => store.updateGroup(groupId, { peerLinks: Array.isArray(links) ? links : [] }));
 
   // Muse 账号
   h('muse:add', input => store.addMuse(input));
@@ -136,9 +170,9 @@ function registerIpc() {
   h('group:remove', id => { store.removeGroup(id); return true; });
   h('group:messages', id => store.data.messages[id] || []);
   h('group:clear', id => { store.clearMessages(id); return true; });
-  h('group:send', (id, text) => {
+  h('group:send', (id, text, attachments = []) => {
     // 不等待整个调度完成，消息通过事件实时推送
-    orchestrator.handleUserMessage(id, text).catch(e => emit('toast', { type: 'error', text: e.message }));
+    orchestrator.handleUserMessage(id, text, { attachments }).catch(e => emit('toast', { type: 'error', text: e.message }));
     return true;
   });
   h('group:stop', id => { orchestrator.stop(id); return true; });
@@ -156,9 +190,12 @@ function registerIpc() {
         break;
       }
     }
-    const r = await muses.pullLatestReply(target.senderId, anchorText);
-    if (!r || !r.text) throw new Error('网页中暂未检测到可同步的回复，请打开该账号网页确认已生成');
-    const updated = store.updateMessage(groupId, msgId, { status: 'done', text: r.text });
+    const r = await muses.pullLatestReply(target.senderId, anchorText, { groupId });
+    if (!r || (!r.text && !(r.images && r.images.length) && !(r.attachments && r.attachments.length))) {
+      throw new Error('网页中暂未检测到可同步的回复，请打开该账号网页确认已生成');
+    }
+    const nonImg = (r.attachments || []).filter(a => !a.isImage);
+    const updated = store.updateMessage(groupId, msgId, { status: 'done', text: r.text || '', images: r.images || [], attachments: nonImg });
     if (updated) emit('message:update', updated);
     return updated;
   });

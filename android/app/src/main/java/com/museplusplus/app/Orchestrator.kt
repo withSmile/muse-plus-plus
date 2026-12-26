@@ -309,8 +309,9 @@ class Orchestrator(
             val names = (0 until files.length()).map { "- " + files.getJSONObject(it).optString("name") }
             parts.add("—— 群文件 ——\n" + names.joinToString("\n"))
         }
+        parts.add("—— 本条消息随附上传的文件 ——\n无（当前移动端未上传图片/视频/文件附件；如果对方文字中声称发了原图或文件，说明附件未送达，请直接说明缺文件，不要先回答“已收到”）。")
         parts.add("—— 来自 $fromName 的消息 ——\n$task")
-        parts.add("请直接给出你在群里的回复（会原样转发到群里，不要复述以上说明）。如需其他成员接力，另起一行写“@成员名 具体要求”；需要总指挥决策写“@总指挥”。")
+        parts.add("回复与接力约定：\n1. 直接给出你在群里的回复（不要复述以上说明）。\n2. 阶段性确认或“正在生成中”时不要 @ 其他成员；等成品产出后再另起一行写“@成员名 具体要求”；需要总指挥决策写“@总指挥”。")
         return parts.joinToString("\n\n")
     }
 }
