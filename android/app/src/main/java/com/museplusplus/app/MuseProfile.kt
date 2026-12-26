@@ -113,11 +113,12 @@ object MuseProfile {
             }
         }
 
-        val text = if (percent != null || remText.isNotEmpty()) {
+        val pct = percent
+        val text = if (pct != null || remText.isNotEmpty()) {
             val parts = mutableListOf<String>()
-            if (percent != null) {
-                val pStr = if (abs(percent - percent.roundToInt()) < 0.05) percent.roundToInt().toString()
-                else String.format(Locale.US, "%.1f", percent)
+            if (pct != null) {
+                val pStr = if (abs(pct - pct.roundToInt()) < 0.05) pct.roundToInt().toString()
+                else String.format(Locale.US, "%.1f", pct)
                 parts.add("${if (extra) "额外" else "已用"} $pStr%")
             }
             if (remText.isNotEmpty()) parts.add(remText)
@@ -129,7 +130,7 @@ object MuseProfile {
 
         return JSONObject().apply {
             put("text", text)
-            if (percent != null) put("percent", percent) else put("percent", JSONObject.NULL)
+            if (pct != null) put("percent", pct) else put("percent", JSONObject.NULL)
             put("extra", extra)
             put("resetText", resetText)
             put("raw", raw.take(160))
