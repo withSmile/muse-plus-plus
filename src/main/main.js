@@ -6,6 +6,8 @@ const os = require('os');
 const { Store } = require('./store');
 const { MuseManager } = require('./museManager');
 const { Orchestrator } = require('./orchestrator');
+const { WORKFLOW_TEMPLATES } = require('./workflow');
+const { buildMigrationPack } = require('./migration');
 const commander = require('./commander');
 const { geminiCommander } = require('./geminiCommander');
 const { startLocalApi } = require('./localApi');
@@ -48,6 +50,36 @@ function createMainWindow() {
   });
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   mainWindow.on('closed', () => { mainWindow = null; app.quit(); });
+}
+
+async function exportMobileMigration({ filePath, includeSessions = true, includeMessages = false } = {}) {
+  const dest = String(filePath || '').trim();
+  if (!dest) throw new Error('缺少导出文件路径');
+  const sessions = includeSessions ? await muses.exportAllSessions() : {};
+  const pack = buildMigrationPack({
+    storeData: store.data,
+    sessions,
+    includeSessions: !!includeSessions,
+    includeMessages: !!includeMessages
+  });
+  let cookieCount = 0;
+  let lsAccountCount = 0;
+  for (const s of Object.values(pack.sessions || {})) {
+    cookieCount += Array.isArray(s.cookies) ? s.cookies.length : 0;
+    if (s.localStorage && Object.keys(s.localStorage).length > 0) lsAccountCount++;
+  }
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const content = JSON.stringify(pack, null, 2);
+  fs.writeFileSync(dest, content, 'utf8');
+  return {
+    ok: true,
+    filePath: dest,
+    museCount: pack.muses.length,
+    groupCount: pack.groups.length,
+    cookieCount,
+    lsAccountCount,
+    sizeBytes: Buffer.byteLength(content, 'utf8')
+  };
 }
 
 function registerIpc() {
@@ -229,6 +261,48 @@ function registerIpc() {
     if (f) shell.showItemInFolder(f.path);
     return !!f;
   });
+
+  // 流程画布
+  h('workflow:get', gid => orchestrator.getOrCreateWorkflow(gid));
+  h('workflow:templates', () => WORKFLOW_TEMPLATES);
+  h('workflow:save', (gid, wf) => orchestrator.saveWorkflow(gid, wf));
+  h('workflow:apply-template', (gid, templateKey) => orchestrator.applyWorkflowTemplate(gid, templateKey));
+  h('workflow:send-planner', (gid, opts) => orchestrator.sendWorkflowToPlanner(gid, opts));
+  h('workflow:run', gid => {
+    orchestrator.runWorkflow(gid).catch(e => emit('toast', { type: 'error', text: e.message }));
+    return { ok: true };
+  });
+  h('workflow:run-node', (gid, nodeId) => {
+    orchestrator.runWorkflowNode(gid, nodeId).catch(e => emit('toast', { type: 'error', text: e.message }));
+    return { ok: true };
+  });
+  h('workflow:pause', gid => orchestrator.pauseWorkflow(gid));
+  h('workflow:reset', gid => orchestrator.resetWorkflow(gid));
+
+  // 手机端个人迁移包（纯本地文件，不上传）
+  h('migration:export-mobile', async (opts = {}) => {
+    let targetPath = opts && opts.filePath ? String(opts.filePath).trim() : '';
+    if (!targetPath) {
+      const d = new Date();
+      const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+      const r = await dialog.showSaveDialog(mainWindow, {
+        title: '导出手机端个人迁移包（含登录态，请勿分享）',
+        defaultPath: path.join(app.getPath('desktop'), `musepp-mobile-migration-${ymd}.json`),
+        filters: [{ name: 'Muse++ 迁移包', extensions: ['json'] }]
+      });
+      if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+      targetPath = r.filePath;
+    }
+    return exportMobileMigration({
+      filePath: targetPath,
+      includeSessions: opts.includeSessions !== false,
+      includeMessages: !!opts.includeMessages
+    });
+  });
+  h('migration:reveal', filePath => {
+    if (filePath && fs.existsSync(filePath)) shell.showItemInFolder(filePath);
+    return true;
+  });
 }
 
 // 单实例锁：避免重复打开抢占 17654 端口与覆盖本地数据
@@ -252,7 +326,7 @@ if (!gotLock) {
     commander.clearPending();
     muses = new MuseManager(store, emit);
     orchestrator = new Orchestrator(store, muses, emit);
-    localApiServer = startLocalApi({ store, muses, orchestrator });
+    localApiServer = startLocalApi({ store, muses, orchestrator, exportMobileMigration });
     registerIpc();
     createMainWindow();
   });

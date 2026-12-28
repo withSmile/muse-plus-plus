@@ -98,6 +98,7 @@ async function loadState() {
   renderSidebar();
   if (state.activeGroupId && !activeGroup()) state.activeGroupId = null;
   renderChatShell();
+  window.MuseWorkflowCanvas?.onGroupChange(activeGroup());
 }
 
 async function openGroup(id) {
@@ -115,6 +116,7 @@ async function openGroup(id) {
   // 预热：后台加载群成员的 Muse 网页，减少首次发送等待
   const g = activeGroup();
   if (g) call('muse:warmup', g.memberIds);
+  window.MuseWorkflowCanvas?.onGroupChange(g);
   $('#input').focus();
 }
 
@@ -875,6 +877,19 @@ function openSettingsModal() {
         <div class="field"><label>携带最近群消息条数</label><input id="sCtx" type="number" value="${s.contextMessages}" /></div>
       </div>
     </fieldset>
+    <fieldset><legend>手机端迁移（仅限个人本地使用）</legend>
+      <div class="field">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="checkbox" id="migIncludeSessions" checked style="width:auto;margin:0" />
+          <span>包含各 Muse 账号登录态（Cookie 与本地存储，请妥善保管文件、切勿分享或上传）</span>
+        </label>
+      </div>
+      <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px">
+        <button class="btn primary sm" type="button" id="btnExportMobile">导出手机迁移包 (.json)</button>
+        <button class="btn sm hidden" type="button" id="btnRevealMig">打开所在文件夹</button>
+      </div>
+      <div class="hint" id="migOut" style="margin:0;color:var(--color-slate);font-size:12px">在手机端 Muse++「设置」中导入该文件即可恢复全部账号与登录态。</div>
+    </fieldset>
     <fieldset><legend>所有 Muse 的默认选择器（同一网站只需配置一次）</legend>
       ${SELECTOR_FIELDS.map(([k, label, hint]) => `
         <div class="sel-row"><span>${label}</span><input data-dsel="${k}" value="${esc(s.defaultSelectors?.[k] || '')}" placeholder="${esc(hint)}" /></div>`).join('')}
@@ -918,6 +933,35 @@ function openSettingsModal() {
       catch (e) { o.textContent = '❌ 失败'; }
     };
     root.querySelector('#cancel').onclick = closeModal;
+    let lastMigPath = '';
+    root.querySelector('#btnRevealMig').onclick = () => {
+      if (lastMigPath) call('migration:reveal', lastMigPath);
+    };
+    root.querySelector('#btnExportMobile').onclick = async () => {
+      const btn = root.querySelector('#btnExportMobile');
+      const out = root.querySelector('#migOut');
+      const revealBtn = root.querySelector('#btnRevealMig');
+      const includeSessions = root.querySelector('#migIncludeSessions').checked;
+      btn.disabled = true;
+      out.textContent = '正在导出迁移包…';
+      try {
+        const r = await call('migration:export-mobile', { includeSessions });
+        if (!r || r.canceled) {
+          out.textContent = '已取消导出。';
+          return;
+        }
+        lastMigPath = r.filePath || '';
+        revealBtn.classList.toggle('hidden', !lastMigPath);
+        const kb = Math.max(1, Math.round((r.sizeBytes || 0) / 1024));
+        out.textContent = `已导出 ${r.museCount} 个账号、${r.groupCount} 个群聊、${r.cookieCount} 条 Cookie（${kb} KB）→ ${lastMigPath}`;
+        toast('手机迁移包已导出到本机', 'ok');
+      } catch (e) {
+        out.textContent = '导出失败：' + (e.message || e);
+        toast('导出失败', 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    };
     root.querySelector('#ok').onclick = async () => {
       await call('settings:save', collect());
       closeModal(); await loadState(); toast('设置已保存', 'ok');
@@ -1203,9 +1247,24 @@ api.on((channel, p) => {
     }
     case 'muse:status': if (p.error) toast(`Muse 网页加载失败：${p.error}`, 'error'); break;
     case 'muse:picked': onPicked(p); break;
+    case 'workflow:updated': window.MuseWorkflowCanvas?.onWorkflowUpdated(p); break;
     case 'toast': toast(p.text, p.type); break;
   }
 });
+
+if (window.MuseWorkflowCanvas) {
+  window.MuseWorkflowCanvas.init({
+    getActiveGroup: activeGroup,
+    getMembers: () => (activeGroup()?.memberIds || []).map(id => museById(id)).filter(Boolean),
+    getMuseById: museById,
+    esc,
+    toast,
+    openModal,
+    closeModal,
+    avatarHtml,
+    openFile: p => call('chat:open-file', p)
+  });
+}
 
 loadState().then(() => {
   if (state.muses.length) {

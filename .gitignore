@@ -3,7 +3,10 @@ dist/
 out/
 *.log
 .bridge/
+.glink/
 android/.gradle/
 android/build/
 android/app/build/
 android/local.properties
+*.musepack
+musepp-mobile-migration*.json

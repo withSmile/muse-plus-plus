@@ -511,6 +511,13 @@
   function openSettingsSheet() {
     const s = state.settings, c = s.commander;
     openSheet(`<h3>设置</h3>
+      <div class="field" style="padding:12px;border:1px solid #e5e7eb;border-radius:10px;background:#f8fafc;margin-bottom:14px">
+        <label style="margin-bottom:6px">从电脑迁移（恢复账号与登录态）</label>
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          <button class="btn primary sm" id="impMigration">导入电脑迁移包 (.json)</button>
+        </div>
+        <div class="hint" style="margin:6px 0 0">${state.multiProfile === false ? '提示：当前系统 WebView 不支持多账号隔离，请先在应用商店升级 Android System WebView。' : '在电脑端「设置 → 手机端迁移」导出的 JSON 文件，导入后可恢复全部 Muse 账号、群聊与 Cookie 登录态。'}</div>
+      </div>
       <div class="field"><label>总指挥名称</label><input id="cName" value="${esc(c.name)}" /></div>
       <div class="field"><label>接口地址 baseURL（OpenAI 兼容，留空 Key 则群聊默认广播）</label><input id="cBase" value="${esc(c.baseURL)}" /></div>
       <div class="field"><label>模型名称</label><input id="cModel" value="${esc(c.model)}" placeholder="如 gpt-4o-mini / deepseek-chat / gemini-2.5-flash" /></div>
@@ -534,6 +541,21 @@
         const o = root.querySelector('#cTestOut'); o.textContent = '测试中…';
         try { o.textContent = '✅ ' + String(await call('commander:test', collect().commander)).slice(0, 40); }
         catch { o.textContent = '❌ 连接失败'; }
+      };
+      root.querySelector('#impMigration').onclick = async () => {
+        const btn = root.querySelector('#impMigration');
+        btn.disabled = true;
+        try {
+          const r = await call('migration:import');
+          if (!r || r.canceled) return;
+          closeSheet();
+          await loadState();
+          toast(`已导入 ${r.museCount} 个账号、${r.groupCount} 个群聊、${r.cookieCount} 条登录 Cookie`, 'ok');
+        } catch (e) {
+          toast('导入失败：' + (e.message || e), 'error');
+        } finally {
+          btn.disabled = false;
+        }
       };
       root.querySelector('#cancel').onclick = closeSheet;
       root.querySelector('#ok').onclick = async () => { await call('settings:save', collect()); closeSheet(); await loadState(); toast('已保存', 'ok'); };

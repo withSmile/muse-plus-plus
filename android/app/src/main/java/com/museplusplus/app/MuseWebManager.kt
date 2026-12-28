@@ -132,6 +132,37 @@ class MuseWebManager(
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                // 若存在桌面端迁移包导出的待注入 localStorage，按 origin 一次性写入并重载（先删后写防死循环）
+                if (!url.isNullOrBlank()) {
+                    val pendingFile = store.pendingLocalStorageFile(museId)
+                    if (pendingFile.exists()) {
+                        try {
+                            val parsed = URL(url)
+                            val origin = buildString {
+                                append(parsed.protocol).append("://").append(parsed.host)
+                                val defaultPort = if (parsed.protocol == "https") 443 else 80
+                                if (parsed.port != -1 && parsed.port != defaultPort) append(":").append(parsed.port)
+                            }
+                            val allOrigins = JSONObject(pendingFile.readText(Charsets.UTF_8))
+                            val kv = allOrigins.optJSONObject(origin)
+                            if (kv != null && kv.length() > 0) {
+                                allOrigins.remove(origin)
+                                if (allOrigins.length() == 0) {
+                                    pendingFile.delete()
+                                } else {
+                                    pendingFile.writeText(allOrigins.toString(), Charsets.UTF_8)
+                                }
+                                val injectJs = "(function(){try{var d=" + kv.toString() + ";Object.keys(d).forEach(function(k){try{window.localStorage.setItem(k,d[k]);}catch(e){}});}catch(e){}return 'ok';})()"
+                                view?.evaluateJavascript(injectJs) {
+                                    view.reload()
+                                }
+                                return
+                            }
+                        } catch (_: Exception) {
+                            try { pendingFile.delete() } catch (_: Exception) {}
+                        }
+                    }
+                }
                 emit("muse:status", JSONObject().put("museId", museId).put("loaded", true))
                 mainHandler.postDelayed({ syncProfileAsync(museId, false) }, 2000)
                 mainHandler.postDelayed({
@@ -230,6 +261,46 @@ class MuseWebManager(
                 wv.destroy()
             }
         }
+    }
+
+    /**
+     * 将桌面端迁移包中的 Cookie 与 localStorage 导入到对应账号的独立 WebView Profile
+     */
+    suspend fun importSessions(sessionsObj: JSONObject): Pair<Int, Int> {
+        var cookieCount = 0
+        var lsAccountCount = 0
+        withContext(Dispatchers.Main) {
+            destroyAll()
+            val keys = sessionsObj.keys()
+            while (keys.hasNext()) {
+                val museId = keys.next()
+                val sData = sessionsObj.optJSONObject(museId) ?: continue
+                val cm = cookieManagerFor(museId)
+                cm.setAcceptCookie(true)
+                val cookiesArr = sData.optJSONArray("cookies")
+                if (cookiesArr != null) {
+                    for (i in 0 until cookiesArr.length()) {
+                        val c = cookiesArr.optJSONObject(i) ?: continue
+                        val entry = MigrationPack.buildCookieEntry(c) ?: continue
+                        suspendCancellableCoroutine<Boolean> { cont ->
+                            cm.setCookie(entry.url, entry.header) { ok ->
+                                if (cont.isActive) cont.resume(ok)
+                            }
+                        }
+                        cookieCount++
+                    }
+                    cm.flush()
+                }
+                val lsObj = sData.optJSONObject("localStorage")
+                if (lsObj != null && lsObj.length() > 0) {
+                    try {
+                        store.pendingLocalStorageFile(museId).writeText(lsObj.toString(), Charsets.UTF_8)
+                        lsAccountCount++
+                    } catch (_: Exception) {}
+                }
+            }
+        }
+        return Pair(cookieCount, lsAccountCount)
     }
 
     fun destroyAll() {

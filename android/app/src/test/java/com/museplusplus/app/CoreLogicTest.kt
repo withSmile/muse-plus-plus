@@ -148,4 +148,94 @@ class CoreLogicTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun testMigrationPackCookieHeadersAndStoreImport() {
+        val hostCk = MigrationPack.buildCookieEntry(
+            JSONObject()
+                .put("name", "__Host-auth")
+                .put("value", "v1")
+                .put("domain", ".muse.ai")
+                .put("path", "/sub")
+                .put("secure", false)
+                .put("httpOnly", true)
+                .put("hostOnly", false)
+                .put("sameSite", "no_restriction")
+                .put("expirationDate", 1900000000.0)
+        )
+        assertNotNull(hostCk)
+        assertEquals("https://muse.ai/", hostCk!!.url)
+        assertFalse(hostCk.header.contains("Domain="))
+        assertTrue(hostCk.header.contains("Path=/"))
+        assertTrue(hostCk.header.contains("Secure"))
+        assertTrue(hostCk.header.contains("HttpOnly"))
+        assertTrue(hostCk.header.contains("SameSite=None"))
+
+        val hostOnlyCk = MigrationPack.buildCookieEntry(
+            JSONObject()
+                .put("name", "sid")
+                .put("value", "abc")
+                .put("domain", ".muse.ai")
+                .put("path", "/")
+                .put("secure", false)
+                .put("hostOnly", true)
+                .put("sameSite", "no_restriction")
+        )
+        assertNotNull(hostOnlyCk)
+        assertFalse(hostOnlyCk!!.header.contains("Domain="))
+        assertFalse(hostOnlyCk.header.contains("SameSite=None"))
+
+        val domainCk = MigrationPack.buildCookieEntry(
+            JSONObject()
+                .put("name", "c_user")
+                .put("value", "123")
+                .put("domain", ".muse.ai")
+                .put("path", "/")
+                .put("secure", true)
+                .put("hostOnly", false)
+                .put("sameSite", "lax")
+        )
+        assertNotNull(domainCk)
+        assertTrue(domainCk!!.header.contains("Domain=.muse.ai"))
+        assertTrue(domainCk.header.contains("SameSite=Lax"))
+
+        val dir = Files.createTempDirectory("musepp-mig-test").toFile()
+        try {
+            val store = Store(dir)
+            val pack = JSONObject()
+                .put("format", MigrationPack.FORMAT)
+                .put("settings", JSONObject().put("userName", "测试老大"))
+                .put(
+                    "muses",
+                    JSONArray().put(
+                        JSONObject().put("id", "m_custom1").put("name", "Astro").put("url", "https://muse.ai/")
+                    )
+                )
+                .put(
+                    "groups",
+                    JSONArray().put(
+                        JSONObject().put("id", "g_custom1").put("name", "核心群")
+                            .put("memberIds", JSONArray().put("m_custom1"))
+                    )
+                )
+                .put(
+                    "knowledge",
+                    JSONObject().put(
+                        "g_custom1",
+                        JSONArray().put(JSONObject().put("id", "k_1").put("title", "规范").put("content", "保持一致"))
+                    )
+                )
+
+            val summary = store.importMigrationPack(pack)
+            assertEquals(1, summary.getInt("museCount"))
+            assertEquals(1, summary.getInt("groupCount"))
+            assertEquals("测试老大", store.settings().getString("userName"))
+            val m = store.getMuse("m_custom1")
+            assertNotNull(m)
+            assertEquals("muse_m_custom1", m!!.getString("profileName"))
+            assertEquals(1, store.listKnowledge("g_custom1").length())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

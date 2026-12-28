@@ -4,6 +4,13 @@ const { pathToFileURL } = require('url');
 const commander = require('./commander');
 const { retrieve } = require('./knowledge');
 const { guessMime } = require('./store');
+const {
+  buildTemplateWorkflow,
+  normalizeWorkflow,
+  buildPlannerPrompt,
+  parsePlannerRefinement,
+  buildNodeExecutionPrompt
+} = require('./workflow');
 
 const ALL_WORDS = ['所有人', '全体', 'all'];
 const COMMANDER_ALIASES = ['总指挥'];
@@ -40,6 +47,7 @@ class Orchestrator {
     this.muses = museManager;
     this.emit = emit;
     this.rounds = new Map(); // groupId -> 当前轮次号（停止时递增，让后续任务作废）
+    this.wfRuns = new Map(); // groupId -> 当前流程运行令牌（暂停/重置时递增，使旧执行作废）
   }
 
   // ---------- 工具 ----------
@@ -375,6 +383,287 @@ class Orchestrator {
     parts.push(`—— 来自 ${fromName} 的消息 ——\n${task}`);
     parts.push(`回复与接力约定：\n1. 直接给出你在群里的回复（不要复述以上说明）。\n2. 阶段性确认或“正在生成中”时不要 @ 其他成员；等成品（图片/视频/最终结论）产出后再另起一行写“@成员名 具体要求”；需要总指挥决策写“@总指挥”。\n3. 需要把图片或文件交给其他成员时，直接在回复中发出文件本体，Muse++ 会自动同步到群聊并上传给被 @ 的成员。`);
     return parts.join('\n\n');
+  }
+
+  // ---------- 流程画布（Workflow Canvas） ----------
+  _wfToken(groupId) { return this.wfRuns.get(groupId) || 0; }
+
+  _saveAndEmitWorkflow(groupId, wf) {
+    wf.updatedAt = Date.now();
+    this.store.saveWorkflow(groupId, wf);
+    this.emit('workflow:updated', wf);
+    return wf;
+  }
+
+  getOrCreateWorkflow(groupId) {
+    const group = this.store.getGroup(groupId);
+    if (!group) throw new Error('群不存在');
+    let wf = this.store.getWorkflow(groupId);
+    if (!wf) {
+      wf = buildTemplateWorkflow('video-pipeline', group, this._members(group));
+      this._saveAndEmitWorkflow(groupId, wf);
+    } else if (Array.isArray(wf.nodes) && wf.nodes.some(n => typeof n.x !== 'number' || typeof n.y !== 'number')) {
+      wf = normalizeWorkflow(wf, group, this._members(group));
+      this._saveAndEmitWorkflow(groupId, wf);
+    }
+    return wf;
+  }
+
+  saveWorkflow(groupId, wf) {
+    const group = this.store.getGroup(groupId);
+    if (!group) throw new Error('群不存在');
+    const normalized = normalizeWorkflow(wf, group, this._members(group));
+    return this._saveAndEmitWorkflow(groupId, normalized);
+  }
+
+  applyWorkflowTemplate(groupId, templateKey) {
+    const group = this.store.getGroup(groupId);
+    if (!group) throw new Error('群不存在');
+    this.wfRuns.set(groupId, this._wfToken(groupId) + 1);
+    const wf = buildTemplateWorkflow(templateKey, group, this._members(group));
+    return this._saveAndEmitWorkflow(groupId, wf);
+  }
+
+  /** 将当前画布蓝图发给指定规划 Muse（不触发普通 @ 接力死循环） */
+  async sendWorkflowToPlanner(groupId, { plannerMuseId, autoApply = true, autoRun = false } = {}) {
+    const group = this.store.getGroup(groupId);
+    if (!group) throw new Error('群不存在');
+    const members = this._members(group);
+    let wf = this.getOrCreateWorkflow(groupId);
+    const targetId = plannerMuseId || wf.plannerMuseId || (members[0] && members[0].id) || '';
+    const planner = this.store.getMuse(targetId);
+    if (!planner) throw new Error('未找到可用的规划 Muse，请先在群内添加成员');
+    wf.plannerMuseId = planner.id;
+    wf.status = 'planning';
+    this._saveAndEmitWorkflow(groupId, wf);
+
+    const prompt = buildPlannerPrompt(wf, group, members);
+    const msg = this._post(groupId, {
+      senderType: 'muse',
+      senderId: planner.id,
+      senderName: planner.name,
+      text: '',
+      status: 'pending'
+    });
+
+    let replyText = '';
+    try {
+      const r = await this.muses.ask(planner.id, prompt, {
+        groupId,
+        onProgress: t => this._update(groupId, msg.id, { status: 'streaming', text: t })
+      });
+      replyText = (r && r.text) || '';
+      const outImages = normalizeAttachmentList(Array.isArray(r && r.images) ? r.images : []);
+      const outAtts = normalizeAttachmentList([
+        ...(Array.isArray(r && r.attachments) ? r.attachments : []),
+        ...outImages
+      ]);
+      const nonImgOut = outAtts.filter(a => !a.isImage);
+      this._update(groupId, msg.id, {
+        status: (r && r.timeout) ? 'timeout' : 'done',
+        text: replyText,
+        images: outImages,
+        attachments: nonImgOut
+      });
+    } catch (e) {
+      const errMsg = (e && e.message) || String(e);
+      this._update(groupId, msg.id, { status: 'error', text: `「${planner.name}」规划出错：${errMsg}` });
+      wf.status = 'error';
+      this._saveAndEmitWorkflow(groupId, wf);
+      throw e;
+    }
+
+    wf.lastPlanText = replyText;
+    wf.lastPlanAt = Date.now();
+    wf.status = 'idle';
+
+    let appliedCount = 0;
+    if (autoApply) {
+      const parsed = parsePlannerRefinement(replyText, wf, members);
+      appliedCount = parsed.appliedCount;
+      if (appliedCount > 0 || parsed.updatedWorkflow.goal !== wf.goal) {
+        wf = normalizeWorkflow({
+          ...parsed.updatedWorkflow,
+          lastPlanText: wf.lastPlanText,
+          lastPlanAt: wf.lastPlanAt,
+          status: 'idle'
+        }, group, members);
+        this._system(groupId, `已根据「${planner.name}」的规划建议自动回填 ${appliedCount} 个流程节点。`);
+      }
+    }
+
+    this._saveAndEmitWorkflow(groupId, wf);
+
+    if (autoRun) {
+      wf = await this.runWorkflow(groupId);
+    }
+    return { workflow: wf, replyText, appliedCount, messageId: msg.id };
+  }
+
+  /** 执行单个流程节点：汇总上游文本产出与去重附件，调用真实 Muse 问答与媒体抓取 */
+  async runWorkflowNode(groupId, nodeId, { runToken } = {}) {
+    const group = this.store.getGroup(groupId);
+    if (!group) throw new Error('群不存在');
+    const members = this._members(group);
+    const wf = this.getOrCreateWorkflow(groupId);
+    const node = wf.nodes.find(n => n.id === nodeId);
+    if (!node) throw new Error('流程节点不存在');
+    const token = runToken !== undefined ? runToken : this._wfToken(groupId);
+    const isStale = () => this._wfToken(groupId) !== token;
+    if (isStale()) return node;
+
+    const muse = this.store.getMuse(node.museId) || members[0];
+    if (!muse) {
+      node.status = 'error';
+      node.error = '节点未分配有效的 Muse 成员';
+      this._saveAndEmitWorkflow(groupId, wf);
+      return node;
+    }
+
+    const depIds = Array.isArray(node.dependsOn) ? node.dependsOn : [];
+    const upstreamNodes = depIds.map(id => wf.nodes.find(n => n.id === id)).filter(Boolean);
+
+    let inboundAtts = [];
+    if (node.passAttachments !== false) {
+      const rawAtts = [];
+      for (const u of upstreamNodes) {
+        if (Array.isArray(u.outputAttachments)) rawAtts.push(...u.outputAttachments);
+        if (Array.isArray(u.outputImages)) rawAtts.push(...u.outputImages);
+      }
+      inboundAtts = normalizeAttachmentList(rawAtts);
+    }
+
+    const prompt = buildNodeExecutionPrompt(wf, node, upstreamNodes, members);
+    node.status = 'running';
+    node.error = '';
+    this._saveAndEmitWorkflow(groupId, wf);
+
+    const msg = this._post(groupId, {
+      senderType: 'muse',
+      senderId: muse.id,
+      senderName: muse.name,
+      text: '',
+      status: 'pending'
+    });
+
+    try {
+      const r = await this.muses.ask(muse.id, prompt, {
+        groupId,
+        attachments: inboundAtts,
+        onProgress: t => this._update(groupId, msg.id, { status: 'streaming', text: t })
+      });
+      const reply = (r && r.text) || '';
+      const outImages = normalizeAttachmentList(Array.isArray(r && r.images) ? r.images : []);
+      const outAtts = normalizeAttachmentList([
+        ...(Array.isArray(r && r.attachments) ? r.attachments : []),
+        ...outImages
+      ]);
+      const nonImgOut = outAtts.filter(a => !a.isImage);
+      const timedOut = !!(r && r.timeout);
+      this._update(groupId, msg.id, {
+        status: timedOut ? 'timeout' : 'done',
+        text: reply,
+        images: outImages,
+        attachments: nonImgOut
+      });
+      if (isStale()) return node;
+      node.outputText = reply;
+      node.outputImages = outImages;
+      node.outputAttachments = outAtts;
+      node.error = timedOut ? '等待回复超时' : '';
+      node.status = timedOut ? 'error' : 'done';
+      this._saveAndEmitWorkflow(groupId, wf);
+      return node;
+    } catch (e) {
+      const errMsg = (e && e.message) || String(e);
+      this._update(groupId, msg.id, { status: 'error', text: `「${muse.name}」执行节点「${node.title}」出错：${errMsg}` });
+      if (isStale()) return node;
+      node.status = 'error';
+      node.error = errMsg;
+      this._saveAndEmitWorkflow(groupId, wf);
+      return node;
+    }
+  }
+
+  /** 按真实 dependsOn 依赖拓扑波次并行执行流程画布（无视节点自由摆放位置） */
+  async runWorkflow(groupId) {
+    const group = this.store.getGroup(groupId);
+    if (!group) throw new Error('群不存在');
+    const wf = this.getOrCreateWorkflow(groupId);
+    const token = this._wfToken(groupId) + 1;
+    this.wfRuns.set(groupId, token);
+    wf.status = 'running';
+    this._saveAndEmitWorkflow(groupId, wf);
+    this._system(groupId, `开始执行流程画布「${wf.name}」（共 ${wf.nodes.length} 个节点）。`);
+
+    const maxWaves = wf.nodes.length + 2;
+    for (let wave = 0; wave < maxWaves; wave++) {
+      if (this._wfToken(groupId) !== token) return this.store.getWorkflow(groupId) || wf;
+      const byId = new Map(wf.nodes.map(n => [n.id, n]));
+      const toRun = [];
+      let changed = false;
+
+      for (const node of wf.nodes) {
+        if (node.status === 'done' || node.status === 'error' || node.status === 'skipped' || node.status === 'running') continue;
+        const deps = (Array.isArray(node.dependsOn) ? node.dependsOn : []).map(id => byId.get(id)).filter(Boolean);
+        const blockedDep = deps.find(u => u.status === 'error' || u.status === 'skipped');
+        if (blockedDep) {
+          node.status = 'skipped';
+          node.error = `上游节点「${blockedDep.title}」未完成（${blockedDep.status}），已跳过`;
+          changed = true;
+          continue;
+        }
+        const allDepsDone = deps.every(u => u.status === 'done');
+        if (allDepsDone) toRun.push(node);
+      }
+      if (changed) this._saveAndEmitWorkflow(groupId, wf);
+
+      if (!toRun.length) {
+        if (!changed) break;
+        continue;
+      }
+
+      toRun.sort((a, b) => (Number(a.x) || 0) - (Number(b.x) || 0) || (Number(a.y) || 0) - (Number(b.y) || 0) || (Number(a.stage) || 1) - (Number(b.stage) || 1));
+      await Promise.all(toRun.map(node => this.runWorkflowNode(groupId, node.id, { runToken: token })));
+      if (this._wfToken(groupId) !== token) return this.store.getWorkflow(groupId) || wf;
+    }
+
+    const doneCount = wf.nodes.filter(n => n.status === 'done').length;
+    const errorCount = wf.nodes.filter(n => n.status === 'error').length;
+    const skippedCount = wf.nodes.filter(n => n.status === 'skipped').length;
+    wf.status = (errorCount > 0 || skippedCount > 0) ? 'error' : 'done';
+    this._saveAndEmitWorkflow(groupId, wf);
+    this._system(groupId, `流程画布「${wf.name}」执行结束：完成 ${doneCount} 个，失败 ${errorCount} 个，跳过 ${skippedCount} 个。`);
+    return wf;
+  }
+
+  /** 暂停当前流程运行：递增运行令牌并标记为 paused */
+  pauseWorkflow(groupId) {
+    const wf = this.getOrCreateWorkflow(groupId);
+    this.wfRuns.set(groupId, this._wfToken(groupId) + 1);
+    wf.status = 'paused';
+    for (const n of wf.nodes) {
+      if (n.status === 'running') n.status = 'idle';
+    }
+    this._saveAndEmitWorkflow(groupId, wf);
+    this._system(groupId, `已暂停流程画布「${wf.name}」（已完成节点进度已保留）。`);
+    return wf;
+  }
+
+  /** 停止运行并重置全部节点状态、产出与错误 */
+  resetWorkflow(groupId) {
+    const wf = this.getOrCreateWorkflow(groupId);
+    this.wfRuns.set(groupId, this._wfToken(groupId) + 1);
+    wf.status = 'idle';
+    for (const n of wf.nodes) {
+      n.status = 'idle';
+      n.outputText = '';
+      n.outputImages = [];
+      n.outputAttachments = [];
+      n.error = '';
+    }
+    this._saveAndEmitWorkflow(groupId, wf);
+    return wf;
   }
 }
 

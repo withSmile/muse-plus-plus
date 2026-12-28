@@ -6,6 +6,7 @@
   <title>Muse++ 群聊</title>
   <link rel="icon" href="../../assets/icon.png" />
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="workflowCanvas.css" />
 </head>
 <body>
   <header class="titlebar">
@@ -55,6 +56,10 @@
       <div class="chat-view hidden" id="chatView">
         <header class="chat-head">
           <div class="chat-title"><span id="chatTitle"></span> <span class="count" id="chatCount"></span></div>
+          <div class="view-tabs" id="viewTabs" role="tablist" aria-label="视图切换">
+            <button class="view-tab active" id="tabChat" data-view="chat" type="button" role="tab" aria-selected="true">群聊</button>
+            <button class="view-tab" id="tabCanvas" data-view="canvas" type="button" role="tab" aria-selected="false">流程画布 <span class="view-tab-count" id="tabCanvasCount">0</span></button>
+          </div>
           <div class="head-actions">
             <div class="msg-search hidden" id="msgSearchBox"><input id="msgSearch" placeholder="搜索聊天记录" /></div>
             <button class="icon-btn round" id="btnSearch" title="搜索"><svg viewBox="0 0 24 24" class="ic"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
@@ -78,6 +83,52 @@
           </div>
           <div class="composer-hint" id="composerHint"></div>
         </footer>
+        <section class="wf-view hidden" id="canvasView" aria-label="流程画布">
+          <div class="wf-bar">
+            <div class="wf-bar-left">
+              <input class="wf-name-input" id="wfName" type="text" placeholder="流程名称" maxlength="80" />
+              <span class="wf-status-badge" id="wfStatusBadge">待命</span>
+            </div>
+            <div class="wf-bar-right">
+              <select class="wf-select" id="wfTemplateSelect" aria-label="套用工作流模板">
+                <option value="">套用工作流模板…</option>
+              </select>
+              <button class="btn wf-btn" id="wfAddNode" type="button">+ 添加节点</button>
+              <button class="btn wf-btn" id="wfAutoLayoutBtn" type="button" title="按依赖连线自动整齐排列所有节点">自动整理</button>
+              <button class="btn wf-btn wf-btn-plan" id="wfPlanBtn" type="button">发给 Muse 规划</button>
+              <button class="btn primary wf-btn" id="wfRunBtn" type="button">启动工作流</button>
+              <button class="btn wf-btn" id="wfPauseBtn" type="button">暂停</button>
+              <button class="btn wf-btn" id="wfResetBtn" type="button">重置</button>
+            </div>
+          </div>
+          <div class="wf-goal-bar">
+            <label class="wf-goal-label" for="wfPlannerSelect">总策划</label>
+            <select class="wf-select wf-select-sm" id="wfPlannerSelect"></select>
+            <input class="wf-goal-input" id="wfGoalInput" type="text" placeholder="输入流程整体目标与验收标准（发给 Muse 规划时会一起带上）…" maxlength="2000" />
+            <label class="wf-auto-run">
+              <input id="wfAutoRun" type="checkbox" />
+              <span>规划后自动执行</span>
+            </label>
+            <button class="btn wf-btn hidden" id="wfViewPlanBtn" type="button">查看最新规划</button>
+          </div>
+          <div class="wf-link-banner hidden" id="wfLinkBanner">
+            <span id="wfLinkBannerText">请选择目标节点建立依赖连线</span>
+            <button class="btn wf-btn" id="wfCancelLinkBtn" type="button">取消连线</button>
+          </div>
+          <div class="wf-board-wrap" id="wfBoardWrap">
+            <div class="wf-world" id="wfWorld">
+              <svg class="wf-svg" id="wfSvg" aria-hidden="true"></svg>
+              <div class="wf-nodes" id="wfNodes"></div>
+            </div>
+          </div>
+          <div class="wf-zoom-bar" aria-label="画布缩放与操作提示">
+            <span class="wf-zoom-tip">拖卡片移位置 · 拖圆点连线 · 双击空白新建</span>
+            <button class="wf-zoom-btn" id="wfZoomOut" type="button" title="缩小">−</button>
+            <span class="wf-zoom-val" id="wfZoomVal">100%</span>
+            <button class="wf-zoom-btn" id="wfZoomIn" type="button" title="放大">+</button>
+            <button class="wf-zoom-btn wf-zoom-fit" id="wfZoomFit" type="button" title="适应画面">适应</button>
+          </div>
+        </section>
       </div>
     </main>
   </div>
@@ -87,6 +138,7 @@
   <div class="modal-mask hidden" id="modalMask"><div class="modal" id="modal"></div></div>
   <div class="toasts" id="toasts"></div>
 
+  <script src="workflowCanvas.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -44,7 +44,8 @@ function defaultData() {
     groups: [],  // {id,name,memberIds,pinned,mode,createdAt}
     messages: {},// groupId -> [{id,groupId,senderType,senderId,senderName,text,ts,status,mentions}]
     knowledge: {},// groupId -> [{id,title,content,createdAt}]
-    files: {}    // groupId -> [{id,name,path,size,addedAt}]
+    files: {},    // groupId -> [{id,name,path,size,addedAt}]
+    workflows: {} // groupId -> 流程画布配置与节点状态
   };
 }
 
@@ -72,7 +73,7 @@ class Store {
         commander: cmd,
         defaultSelectors: { ...DEFAULT_SELECTORS, ...((raw.settings || {}).defaultSelectors || {}) } };
       for (const k of ['muses', 'groups']) raw[k] = raw[k] || [];
-      for (const k of ['messages', 'knowledge', 'files']) raw[k] = raw[k] || {};
+      for (const k of ['messages', 'knowledge', 'files', 'workflows']) raw[k] = raw[k] || {};
       // 清理历史上被未加载完成的设置弹窗或异常长数字百分比覆盖的脏额度文本
       for (const m of raw.muses) {
         if (!m || !m.usageText) continue;
@@ -97,6 +98,17 @@ class Store {
             if (!m.text) {
               m.text = '（上次等待回复时已中断，可点击“拉取最新回复”同步网页内容）';
             }
+          }
+        }
+      }
+      // 清理上次退出/重启时残留的流程画布 running / planning 状态
+      for (const wf of Object.values(raw.workflows)) {
+        if (!wf || typeof wf !== 'object') continue;
+        if (wf.status === 'running') wf.status = 'paused';
+        else if (wf.status === 'planning') wf.status = 'idle';
+        if (Array.isArray(wf.nodes)) {
+          for (const n of wf.nodes) {
+            if (n && n.status === 'running') n.status = 'idle';
           }
         }
       }
@@ -184,6 +196,7 @@ class Store {
     delete this.data.messages[id];
     delete this.data.knowledge[id];
     delete this.data.files[id];
+    delete this.data.workflows[id];
     try { fs.rmSync(path.join(this.filesDir, id), { recursive: true, force: true }); } catch {}
     this.save();
   }
@@ -285,6 +298,18 @@ class Store {
     if (f) { try { fs.unlinkSync(f.path); } catch {} }
     this.data.files[groupId] = list.filter(x => x.id !== id);
     this.save();
+  }
+
+  // ---------- 流程画布 ----------
+  getWorkflow(groupId) {
+    return (this.data.workflows && this.data.workflows[groupId]) || null;
+  }
+
+  saveWorkflow(groupId, wf) {
+    this.data.workflows = this.data.workflows || {};
+    this.data.workflows[groupId] = wf;
+    this.save();
+    return wf;
   }
 }
 

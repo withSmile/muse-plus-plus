@@ -4,7 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { pathToFileURL } = require('url');
-const { BrowserWindow, clipboard, nativeImage } = require('electron');
+const { BrowserWindow, clipboard, nativeImage, session } = require('electron');
+const { normalizeCookieForMobile, sanitizeLocalStorageMap } = require('./migration');
 const { parseUsageText, extractFromNetworkText, formatTokenCount, isValidUsageInfo, scoreUsageInfo } = require('./museProfile');
 const { getIconPath } = require('./paths');
 
@@ -1929,6 +1930,47 @@ class MuseManager {
       this.busy.delete(museId);
       this.emit('muse:busy', { museId, busy: false });
     }
+  }
+
+  async exportSessionData(museId) {
+    const muse = this.store.getMuse(museId);
+    if (!muse) return { url: '', cookies: [], localStorage: {} };
+    let cookies = [];
+    try {
+      const ses = session.fromPartition(muse.partition);
+      const rawCookies = await ses.cookies.get({});
+      cookies = (Array.isArray(rawCookies) ? rawCookies : []).map(normalizeCookieForMobile).filter(Boolean);
+    } catch {}
+    let localStorage = {};
+    const win = this.windows.get(museId);
+    if (win && !win.isDestroyed()) {
+      try {
+        const curUrl = win.webContents.getURL() || '';
+        if (/^https?:\/\//i.test(curUrl)) {
+          const origin = new URL(curUrl).origin;
+          const kv = await win.webContents.executeJavaScript(`(() => {
+            const out = {};
+            try {
+              for (let i = 0; i < window.localStorage.length; i++) {
+                const k = window.localStorage.key(i);
+                if (k !== null) out[k] = window.localStorage.getItem(k) || '';
+              }
+            } catch {}
+            return out;
+          })()`, true);
+          localStorage = sanitizeLocalStorageMap({ [origin]: kv });
+        }
+      } catch {}
+    }
+    return { url: muse.url || '', cookies, localStorage };
+  }
+
+  async exportAllSessions() {
+    const out = {};
+    for (const m of (this.store.data.muses || [])) {
+      out[m.id] = await this.exportSessionData(m.id);
+    }
+    return out;
   }
 
   shutdown() {

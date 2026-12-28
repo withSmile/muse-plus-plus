@@ -1,6 +1,8 @@
 // 本地 HTTP 控制接口：仅供本机 Muse++ MCP Server 调用（127.0.0.1）
 const http = require('http');
 const fs = require('fs');
+const path = require('path');
+const { buildMigrationPack } = require('./migration');
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -37,7 +39,7 @@ function resolveMuse(store, ref) {
   return store.getMuse(key) || store.data.muses.find(m => m.name === key) || null;
 }
 
-function startLocalApi({ store, muses, orchestrator, port }) {
+function startLocalApi({ store, muses, orchestrator, exportMobileMigration, port }) {
   const listenPort = port !== undefined ? Number(port) : Number(process.env.MUSEPP_API_PORT || 17654);
 
   const server = http.createServer(async (req, res) => {
@@ -107,6 +109,29 @@ function startLocalApi({ store, muses, orchestrator, port }) {
         return sendJson(res, 200, { commander: cmd });
       }
 
+      // GET /api/groups/:ref/workflow
+      const wfGetMatch = req.method === 'GET' && p.match(/^\/api\/groups\/([^/]+)\/workflow$/);
+      if (wfGetMatch) {
+        const group = resolveGroup(store, decodeURIComponent(wfGetMatch[1]));
+        if (!group) return sendJson(res, 404, { error: '群不存在' });
+        const workflow = orchestrator.getOrCreateWorkflow(group.id);
+        return sendJson(res, 200, { workflow });
+      }
+
+      // POST /api/groups/:ref/workflow/run
+      const wfRunMatch = req.method === 'POST' && p.match(/^\/api\/groups\/([^/]+)\/workflow\/run$/);
+      if (wfRunMatch) {
+        const group = resolveGroup(store, decodeURIComponent(wfRunMatch[1]));
+        if (!group) return sendJson(res, 404, { error: '群不存在' });
+        const body = await readBody(req);
+        if (body.wait === false) {
+          orchestrator.runWorkflow(group.id).catch(() => {});
+          return sendJson(res, 200, { ok: true, async: true });
+        }
+        const workflow = await orchestrator.runWorkflow(group.id);
+        return sendJson(res, 200, { ok: true, workflow });
+      }
+
       // POST /api/groups/:ref/dispatch
       const dispMatch = req.method === 'POST' && p.match(/^\/api\/groups\/([^/]+)\/dispatch$/);
       if (dispMatch) {
@@ -169,6 +194,32 @@ function startLocalApi({ store, muses, orchestrator, port }) {
         muses.ensureWindow(muse.id);
         const r = await muses.syncProfile(muse.id, { allowUiProbe: true, forceAvatar: !!body.forceAvatar });
         return sendJson(res, 200, { member: muse.name, ...r });
+      }
+
+      // POST /api/migration/export（仅返回统计，绝不回传敏感 Cookie 或 Token）
+      if (req.method === 'POST' && p === '/api/migration/export') {
+        const body = await readBody(req);
+        const filePath = String(body.filePath || '').trim();
+        if (!filePath) return sendJson(res, 400, { error: '缺少 filePath 参数' });
+        const includeSessions = body.includeSessions !== false;
+        const includeMessages = !!body.includeMessages;
+        if (typeof exportMobileMigration === 'function') {
+          const stats = await exportMobileMigration({ filePath, includeSessions, includeMessages });
+          return sendJson(res, 200, stats);
+        }
+        const pack = buildMigrationPack({ storeData: store.data, sessions: {}, includeSessions: false, includeMessages });
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        const content = JSON.stringify(pack, null, 2);
+        fs.writeFileSync(filePath, content, 'utf8');
+        return sendJson(res, 200, {
+          ok: true,
+          filePath,
+          museCount: pack.muses.length,
+          groupCount: pack.groups.length,
+          cookieCount: 0,
+          lsAccountCount: 0,
+          sizeBytes: Buffer.byteLength(content, 'utf8')
+        });
       }
 
       sendJson(res, 404, { error: '接口不存在' });

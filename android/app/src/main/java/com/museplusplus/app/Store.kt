@@ -12,7 +12,10 @@ import java.util.UUID
 class Store(private val dir: File) {
     private val file = File(dir, "muse-data.json")
     val filesDir = File(dir, "group-files").apply { mkdirs() }
+    val pendingLsDir = File(dir, "pending-ls").apply { mkdirs() }
     val data: JSONObject
+
+    fun pendingLocalStorageFile(museId: String): File = File(pendingLsDir, "$museId.json")
 
     init {
         dir.mkdirs()
@@ -472,5 +475,111 @@ class Store(private val dir: File) {
         }
         obj.put(groupId, next)
         flush()
+    }
+
+    // ---------- 桌面端迁移包导入 ----------
+    @Synchronized
+    fun importMigrationPack(pack: JSONObject): JSONObject {
+        MigrationPack.validate(pack)
+
+        // 合并设置
+        pack.optJSONObject("settings")?.let { srcSettings ->
+            saveSettings(srcSettings)
+        }
+
+        // 重建 muses（保留精确 id 并强制绑定 profileName = "muse_$id"）
+        val srcMuses = pack.optJSONArray("muses") ?: JSONArray()
+        val nextMuses = JSONArray()
+        for (i in 0 until srcMuses.length()) {
+            val raw = srcMuses.optJSONObject(i) ?: continue
+            val id = raw.optString("id").trim().ifEmpty { uid("m_") }
+            val sel = defaultSelectors()
+            raw.optJSONObject("selectors")?.let { rs ->
+                rs.keys().forEach { k -> sel.put(k, rs.get(k)) }
+            }
+            val rawStats = raw.optJSONObject("stats")
+            val m = JSONObject().apply {
+                put("id", id)
+                put("name", raw.optString("name", "Muse").ifBlank { "Muse" })
+                put("role", raw.optString("role", ""))
+                put("avatar", raw.optString("avatar", ""))
+                put("avatarSource", raw.optString("avatarSource", ""))
+                put("remoteName", raw.optString("remoteName", ""))
+                put("url", raw.optString("url", settings().optString("defaultMuseUrl", "https://muse.ai/")))
+                put("profileName", "muse_$id")
+                put("selectors", sel)
+                put("usageText", raw.optString("usageText", ""))
+                put("usageInfo", raw.opt("usageInfo") ?: JSONObject.NULL)
+                put("stats", JSONObject().apply {
+                    put("sentChars", rawStats?.optLong("sentChars", 0L) ?: 0L)
+                    put("recvChars", rawStats?.optLong("recvChars", 0L) ?: 0L)
+                    put("tasks", rawStats?.optLong("tasks", 0L) ?: 0L)
+                })
+                put("createdAt", raw.optLong("createdAt", System.currentTimeMillis()))
+            }
+            nextMuses.put(m)
+        }
+        data.put("muses", nextMuses)
+
+        // 替换 groups
+        val srcGroups = pack.optJSONArray("groups") ?: JSONArray()
+        val nextGroups = JSONArray()
+        for (i in 0 until srcGroups.length()) {
+            val raw = srcGroups.optJSONObject(i) ?: continue
+            val gid = raw.optString("id").trim().ifEmpty { uid("g_") }
+            val g = JSONObject().apply {
+                put("id", gid)
+                put("name", raw.optString("name", "群聊").ifBlank { "群聊" })
+                put("memberIds", raw.optJSONArray("memberIds") ?: JSONArray())
+                put("pinned", raw.optBoolean("pinned", false))
+                put("mode", raw.optString("mode", "commander"))
+                put("peerLinks", raw.optJSONArray("peerLinks") ?: JSONArray())
+                put("createdAt", raw.optLong("createdAt", System.currentTimeMillis()))
+            }
+            nextGroups.put(g)
+        }
+        data.put("groups", nextGroups)
+
+        // 合并 knowledge
+        pack.optJSONObject("knowledge")?.let { srcKb ->
+            val kbObj = JSONObject()
+            srcKb.keys().forEach { gid ->
+                val arr = srcKb.optJSONArray(gid)
+                if (arr != null) kbObj.put(gid, JSONArray(arr.toString()))
+            }
+            data.put("knowledge", kbObj)
+        }
+
+        // 可选 messages（并清理残留 pending/streaming）
+        pack.optJSONObject("messages")?.let { srcMsgs ->
+            val msgsObj = JSONObject()
+            srcMsgs.keys().forEach { gid ->
+                val arr = srcMsgs.optJSONArray(gid) ?: return@forEach
+                val copied = JSONArray(arr.toString())
+                for (i in 0 until copied.length()) {
+                    val m = copied.optJSONObject(i) ?: continue
+                    val st = m.optString("status")
+                    if (st == "pending" || st == "streaming") {
+                        m.put("status", "error")
+                        if (m.optString("text").isEmpty()) {
+                            m.put("text", "（上次等待回复时已中断，可点击“拉取最新回复”同步网页内容）")
+                        }
+                    }
+                }
+                msgsObj.put(gid, copied)
+            }
+            data.put("messages", msgsObj)
+        }
+
+        // 清理旧的待注入 localStorage 文件
+        try {
+            pendingLsDir.listFiles()?.forEach { it.delete() }
+        } catch (_: Exception) {}
+
+        flush()
+        return JSONObject().apply {
+            put("museCount", nextMuses.length())
+            put("groupCount", nextGroups.length())
+        }
     }
 }

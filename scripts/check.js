@@ -8,7 +8,7 @@ const http = require('http');
 const root = path.join(__dirname, '..');
 const files = ['src/main/main.js', 'src/main/paths.js', 'src/main/store.js', 'src/main/museProfile.js', 'src/main/museManager.js',
   'src/main/geminiCommander.js', 'src/main/localApi.js', 'src/mcp/server.js', 'src/main/commander.js',
-  'src/main/orchestrator.js', 'src/main/knowledge.js', 'src/preload.js', 'src/renderer/app.js', 'scripts/bridge-wait.js'];
+  'src/main/workflow.js', 'src/main/migration.js', 'src/main/orchestrator.js', 'src/main/knowledge.js', 'src/preload.js', 'src/renderer/app.js', 'src/renderer/workflowCanvas.js', 'scripts/bridge-wait.js'];
 for (const f of files) execFileSync(process.execPath, ['--check', path.join(root, f)]);
 console.log('✔ 语法检查通过');
 
@@ -18,6 +18,8 @@ const { retrieve } = require('../src/main/knowledge');
 const { formatTokenCount, formatResetDate, isValidUsageInfo, parseUsageText, extractFromNetworkJson, extractFromNetworkText } = require('../src/main/museProfile');
 const { parseGeminiCommanderOutput } = require('../src/main/geminiCommander');
 const { startLocalApi } = require('../src/main/localApi');
+const { buildTemplateWorkflow, hasCycle, normalizeWorkflow, buildPlannerPrompt, parsePlannerRefinement } = require('../src/main/workflow');
+const { MIGRATION_FORMAT, normalizeCookieForMobile, sanitizeLocalStorageMap, buildMigrationPack } = require('../src/main/migration');
 const assert = require('assert');
 
 (async () => {
@@ -305,6 +307,213 @@ const assert = require('assert');
   const noAttPrompt = attOrch.buildMusePrompt(store.getGroup(g.id), store.getMuse(b.id), '原图发你了', '大视频师', 'x', { attachments: [] });
   assert.ok(noAttPrompt.includes('未上传任何图片、视频或文件'));
   console.log('✔ 跨账号附件接力、防幻觉声明、remoteName 与互联标记');
+
+  // 12) 流程画布：模板生成、环路检测、规划提示词与回填、多阶段并行与图片附件透传、暂停与重置、重启自愈
+  const tplWf = buildTemplateWorkflow('video-pipeline', g, [a, b, c]);
+  assert.strictEqual(tplWf.templateKey, 'video-pipeline');
+  assert.strictEqual(tplWf.nodes.length, 5);
+  assert.strictEqual(hasCycle(tplWf.nodes), false);
+  const cyclic = [
+    { id: 'c1', stage: 1, title: 'A', dependsOn: ['c2'] },
+    { id: 'c2', stage: 2, title: 'B', dependsOn: ['c1'] }
+  ];
+  assert.strictEqual(hasCycle(cyclic), true);
+  const normalizedCyclic = normalizeWorkflow({ nodes: cyclic }, g, [a, b]);
+  assert.strictEqual(hasCycle(normalizedCyclic.nodes), false, 'normalizeWorkflow 应自动拆解环路');
+  // 自由拖拽坐标持久化 + 缺失坐标自动补全
+  const customPosWf = normalizeWorkflow({
+    nodes: [
+      { id: 'p1', stage: 1, title: '自由节点A', x: 520, y: 180, dependsOn: [] },
+      { id: 'p2', stage: 2, title: '缺坐标节点B', dependsOn: ['p1'] }
+    ]
+  }, g, [a, b]);
+  assert.strictEqual(customPosWf.nodes[0].x, 520);
+  assert.strictEqual(customPosWf.nodes[0].y, 180);
+  assert.ok(Number.isFinite(customPosWf.nodes[1].x) && Number.isFinite(customPosWf.nodes[1].y), '缺失坐标应自动补齐');
+
+  const planPrompt = buildPlannerPrompt(tplWf, g, [a, b, c]);
+  assert.ok(planPrompt.includes('STAGE 1') && planPrompt.includes(tplWf.nodes[0].id));
+  const refRes = parsePlannerRefinement(
+    '已审阅流程。\n```json\n' + JSON.stringify({ goal: '产出一支高质感竖屏短视频', nodes: [{ id: tplWf.nodes[0].id, member: '剪辑师', prompt: '细化后的分镜脚本要求' }] }) + '\n```',
+    tplWf,
+    [a, b, c]
+  );
+  assert.strictEqual(refRes.appliedCount, 1);
+  assert.strictEqual(refRes.updatedWorkflow.goal, '产出一支高质感竖屏短视频');
+  assert.strictEqual(refRes.updatedWorkflow.nodes[0].museId, b.id);
+
+  const wfImg = store.addFileFromBuffer(g.id, 'wf_keyframe.png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 5, 6, 7, 8]), { mime: 'image/png' });
+  const wfEvents = [];
+  const wfCalls = [];
+  let stage2InFlight = 0;
+  let stage2MaxConcurrency = 0;
+  const wfOrch = new Orchestrator(store, {
+    ask: async (id, prompt, opts = {}) => {
+      const m = store.getMuse(id);
+      if (opts.onProgress) opts.onProgress('生成中…');
+      if (prompt.includes('流程画布规划请求')) {
+        const curWf = store.getWorkflow(g.id);
+        wfCalls.push({ kind: 'planner', muse: m.name });
+        return {
+          text: '规划完成，已细化节点（测试不触发 @剪辑师 接力）。\n```json\n' + JSON.stringify({ goal: '优化后的竖屏短视频目标', nodes: [{ id: curWf.nodes[0].id, prompt: '由规划 Muse 回填的分镜指令' }] }) + '\n```'
+        };
+      }
+      const titleMatch = prompt.match(/节点：「([^」]+)」/);
+      const title = titleMatch ? titleMatch[1] : '';
+      const attNames = (opts.attachments || []).map(x => x.name);
+      wfCalls.push({ kind: 'node', title, muse: m.name, attNames });
+      if (title.startsWith('2A.') || title.startsWith('2B.')) {
+        stage2InFlight++;
+        if (stage2InFlight > stage2MaxConcurrency) stage2MaxConcurrency = stage2InFlight;
+        await new Promise(r => setTimeout(r, 25));
+        stage2InFlight--;
+      }
+      if (title.startsWith('2A.')) {
+        return { text: '首帧参考图已生成', images: [wfImg], attachments: [wfImg] };
+      }
+      return { text: `${title} 已完成` };
+    }
+  }, (ch, p) => wfEvents.push({ ch, status: p && p.status }));
+
+  const initWf = wfOrch.getOrCreateWorkflow(g.id);
+  assert.strictEqual(initWf.nodes.length, 5);
+  const planOut = await wfOrch.sendWorkflowToPlanner(g.id, { plannerMuseId: a.id, autoApply: true, autoRun: false });
+  assert.strictEqual(planOut.appliedCount, 1);
+  assert.strictEqual(wfCalls.length, 1, 'sendWorkflowToPlanner 不应触发普通 @ 接力');
+  assert.ok(planOut.workflow.lastPlanAt > 0 && planOut.workflow.lastPlanText.includes('规划完成'));
+  assert.strictEqual(planOut.workflow.nodes[0].prompt, '由规划 Muse 回填的分镜指令');
+  assert.ok(wfEvents.some(e => e.ch === 'workflow:updated'));
+
+  const runDone = await wfOrch.runWorkflow(g.id);
+  assert.strictEqual(runDone.status, 'done');
+  assert.ok(runDone.nodes.every(n => n.status === 'done'));
+  assert.strictEqual(stage2MaxConcurrency, 2, 'Stage 2 节点应并行执行');
+  const stage3Call = wfCalls.find(c => c.kind === 'node' && c.title.startsWith('3.'));
+  assert.ok(stage3Call && stage3Call.attNames.includes(wfImg.name), '上游图片附件应自动透传到下游节点');
+
+  // resetWorkflow 清空状态与产出
+  const resetWf = wfOrch.resetWorkflow(g.id);
+  assert.strictEqual(resetWf.status, 'idle');
+  assert.ok(resetWf.nodes.every(n => n.status === 'idle' && !n.outputText && !n.outputImages.length && !n.outputAttachments.length && !n.error));
+
+  // pauseWorkflow 在阶段间生效，阻止后续阶段执行
+  const pauseCalls = [];
+  const pauseOrch = new Orchestrator(store, {
+    ask: async (_id, prompt) => {
+      const titleMatch = prompt.match(/节点：「([^」]+)」/);
+      const title = titleMatch ? titleMatch[1] : '';
+      pauseCalls.push(title);
+      if (title.startsWith('1.')) {
+        pauseOrch.pauseWorkflow(g.id);
+      }
+      return { text: 'ok' };
+    }
+  }, () => {});
+  await pauseOrch.runWorkflow(g.id);
+  assert.strictEqual(pauseCalls.length, 1, '暂停后不应继续执行后续阶段');
+  assert.strictEqual(store.getWorkflow(g.id).status, 'paused');
+
+  // 拓扑波次调度：即使 stage 字段与依赖顺序相反，也必须先执行真实上游节点
+  const topoOrder = [];
+  const topoOrch = new Orchestrator(store, {
+    ask: async (_id, prompt) => {
+      const m = prompt.match(/节点：「([^」]+)」/);
+      topoOrder.push(m ? m[1] : '');
+      return { text: 'done' };
+    }
+  }, () => {});
+  topoOrch.saveWorkflow(g.id, {
+    name: '反序依赖测试',
+    nodes: [
+      { id: 't_down', stage: 1, x: 40, y: 40, title: '下游节点', museId: a.id, dependsOn: ['t_up'] },
+      { id: 't_up', stage: 3, x: 480, y: 200, title: '上游节点', museId: b.id, dependsOn: [] }
+    ]
+  });
+  await topoOrch.runWorkflow(g.id);
+  assert.deepStrictEqual(topoOrder, ['上游节点', '下游节点'], '必须按真实 dependsOn 拓扑顺序而非 stage 字段执行');
+
+  // 重启自愈：残留 running/planning 重置为 paused/idle
+  const wfForReload = store.getWorkflow(g.id);
+  wfForReload.status = 'running';
+  wfForReload.nodes[0].status = 'running';
+  store.saveWorkflow(g.id, wfForReload);
+  store.flush();
+  const reloadedWfStore = new Store(dir);
+  const healedWf = reloadedWfStore.getWorkflow(g.id);
+  assert.strictEqual(healedWf.status, 'paused');
+  assert.strictEqual(healedWf.nodes[0].status, 'idle');
+  console.log('✔ 流程画布模板、环路检测、规划回填、并行附件透传与暂停重置');
+
+  // 13) 手机端迁移包构建与 Local API 导出（不回传敏感值）
+  const normCk = normalizeCookieForMobile({
+    name: '__Host-sid', value: 'secret-token-value', domain: 'muse.ai', path: '/',
+    secure: true, httpOnly: true, hostOnly: true, sameSite: 'lax', expirationDate: 1900000000
+  });
+  assert.strictEqual(normCk.name, '__Host-sid');
+  assert.strictEqual(normCk.httpOnly, true);
+  assert.strictEqual(normalizeCookieForMobile({ name: '', domain: 'muse.ai' }), null);
+  const cleanLs = sanitizeLocalStorageMap({
+    'https://muse.ai/': { okKey: 'hello', bigKey: 'x'.repeat(300 * 1024) },
+    'chrome://settings': { nope: '1' }
+  });
+  assert.deepStrictEqual(Object.keys(cleanLs), ['https://muse.ai']);
+  assert.strictEqual(cleanLs['https://muse.ai'].okKey, 'hello');
+  assert.strictEqual(cleanLs['https://muse.ai'].bigKey, undefined);
+
+  const migPack = buildMigrationPack({
+    storeData: store.data,
+    sessions: {
+      [a.id]: { url: 'https://muse.ai/', cookies: [normCk], localStorage: { 'https://muse.ai': { theme: 'light' } } }
+    },
+    includeSessions: true
+  });
+  assert.strictEqual(migPack.format, MIGRATION_FORMAT);
+  assert.strictEqual(migPack.muses.find(m => m.id === a.id).profileName, `muse_${a.id}`);
+  assert.strictEqual(migPack.sessions[a.id].cookies.length, 1);
+
+  const migNoSess = buildMigrationPack({
+    storeData: store.data,
+    sessions: { [a.id]: { url: 'https://muse.ai/', cookies: [normCk], localStorage: {} } },
+    includeSessions: false
+  });
+  assert.deepStrictEqual(migNoSess.sessions, {});
+
+  const migOutFile = path.join(dir, 'test-migration.json');
+  const migApiServer = startLocalApi({
+    store,
+    muses: fakeMuses,
+    orchestrator: orch,
+    port: 0,
+    exportMobileMigration: async ({ filePath }) => {
+      const content = JSON.stringify(migPack);
+      fs.writeFileSync(filePath, content, 'utf8');
+      return { ok: true, filePath, museCount: migPack.muses.length, groupCount: migPack.groups.length, cookieCount: 1, lsAccountCount: 1, sizeBytes: content.length };
+    }
+  });
+  await new Promise(r => migApiServer.once('listening', r));
+  const migPort = migApiServer.address().port;
+  const migResp = await new Promise((resolve, reject) => {
+    const payload = JSON.stringify({ filePath: migOutFile, includeSessions: true });
+    const req = http.request({
+      hostname: '127.0.0.1', port: migPort, path: '/api/migration/export', method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
+    }, res => {
+      let raw = '';
+      res.on('data', d => raw += d);
+      res.on('end', () => resolve({ status: res.statusCode, raw }));
+    });
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+  migApiServer.close();
+  assert.strictEqual(migResp.status, 200);
+  assert.ok(!migResp.raw.includes('secret-token-value'), 'Local API 导出响应不得包含 Cookie 秘密值');
+  const migStats = JSON.parse(migResp.raw);
+  assert.strictEqual(migStats.ok, true);
+  assert.strictEqual(migStats.cookieCount, 1);
+  assert.ok(fs.existsSync(migOutFile));
+  console.log('✔ 手机端迁移包构建、过滤与 Local API 导出');
 
   store.flush();
   console.log('✔ 全部自检通过');

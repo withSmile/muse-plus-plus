@@ -51,6 +51,38 @@ class MainActivity : AppCompatActivity() {
     private var pendingFileGroupId: String? = null
     private var pendingKbCallbackId: String? = null
     private var pendingKbGroupId: String? = null
+    private var pendingMigrationCallbackId: String? = null
+
+    private val pickMigrationLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val cbId = pendingMigrationCallbackId ?: return@registerForActivityResult
+        pendingMigrationCallbackId = null
+        if (uri == null) {
+            return@registerForActivityResult resolveBridge(cbId, JSONObject().put("ok", false).put("canceled", true), null)
+        }
+        scope.launch(Dispatchers.IO) {
+            try {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
+                if (bytes.isEmpty()) throw IllegalArgumentException("迁移包文件为空")
+                if (bytes.size > 30 * 1024 * 1024) throw IllegalArgumentException("迁移包文件超过 30MB 上限")
+                val pack = JSONObject(String(bytes, Charsets.UTF_8))
+                MigrationPack.validate(pack)
+                museManager.destroyAll()
+                val imported = store.importMigrationPack(pack)
+                val (cookieCount, lsAccountCount) = museManager.importSessions(pack.optJSONObject("sessions") ?: JSONObject())
+                val res = JSONObject().apply {
+                    put("ok", true)
+                    put("museCount", imported.optInt("museCount", 0))
+                    put("groupCount", imported.optInt("groupCount", 0))
+                    put("cookieCount", cookieCount)
+                    put("lsAccountCount", lsAccountCount)
+                    put("multiProfile", museManager.multiProfileSupported)
+                }
+                resolveBridge(cbId, res, null)
+            } catch (e: Exception) {
+                resolveBridge(cbId, null, e.message ?: "导入迁移包失败")
+            }
+        }
+    }
 
     private val pickAvatarLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val cbId = pendingAvatarCallbackId ?: return@registerForActivityResult
@@ -425,6 +457,10 @@ class MainActivity : AppCompatActivity() {
                             pickGroupFilesLauncher.launch(arrayOf("*/*"))
                         }
                         "file:remove" -> { store.removeFile(args.optString(0), args.optString(1)); resolveBridge(id, true, null) }
+                        "migration:import" -> {
+                            pendingMigrationCallbackId = id
+                            pickMigrationLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
+                        }
                         "clipboard:copy" -> {
                             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cm.setPrimaryClip(ClipData.newPlainText("Muse++", args.optString(0)))
